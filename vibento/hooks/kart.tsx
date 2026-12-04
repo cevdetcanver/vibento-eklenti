@@ -9,7 +9,7 @@
 
 import { atom, memberOf, read, update } from 'claude-code'
 import type { On } from 'claude-code'
-import { KART_DEPO_ANAHTARI, NEDEN_BICIM, ajanGoster, bantRengi, dugmeIzni, dugmeYokNedeni, duzMetin, kartAnahtari, kartDugmeIzni, kartPlani, kaynakBul, metinBol, soruGirisi, temizGoster, toplamCevap } from './kart-mantik.mjs'
+import { KART_DEPO_ANAHTARI, KAYNAK_ETIKETLERI, NEDEN_BICIM, ROZET_TAVANI, ajanGoster, bantRengi, dugmeIzni, dugmeYokNedeni, duzMetin, kartAnahtari, kartDugmeIzni, kartPlani, kaynakBul, metinBol, rozetBloklari, soruGirisi, temizGoster, toplamCevap } from './kart-mantik.mjs'
 import { uyandirmaMetniMi } from './olay-mantik.mjs'
 import { sunucuAdresi } from './esleme-mantik.mjs'
 import { altinSonucu, hataYaz } from './hata.ts'
@@ -31,6 +31,9 @@ const CEVAP_TAVANI = 100
 // Bunu geçen soru tek satıra sığmaz: yazı tam genişlikte, düğmeler altında (4 Kas gerçek kullanım).
 const YAN_YANA_SORU = 60
 const ONAY_ADRESI = `${sunucuAdresi(undefined)}/onaylar`
+// Rozet yalnız bilinen tema anahtarlarından birini alır (docs/sozlesme-kaynak-rozeti.md §3.1); başka değer bozuk dönüş sayılır.
+const ROZET_RENKLERI = new Set<string>(KAYNAK_ETIKETLERI.map((k) => k.renk))
+const GIRINTI_TAVANI = 8
 
 // Çift basış ve çizim arası: aynı kart ikinci kez göndermez.
 const gonderilen = new Set<string>()
@@ -106,6 +109,67 @@ export const kartKaydet = (on: On) => {
             </Box>
           </Box>
         )
+      }
+      // Kaynak etiketi rozetleri (docs/sozlesme-kaynak-rozeti.md §3.6): yalnız `yazı` parçasında; rozet hakkı yanıt boyunca paylaşılır.
+      // Beklenmedik dönüş ya da çizimde hata: o parça bugünkü tek Markdown ile çizilir (üst belge karar 7).
+      let kalanRozet = ROZET_TAVANI
+      const bozuk = (): never => { throw new Error('rozet') }
+      const dizge = (x: unknown): string => (typeof x === 'string' ? x : bozuk())
+      const parcaCiz = (p: unknown, anahtar: string) => {
+        const q = p as { tur?: unknown, metin?: unknown, adres?: unknown, ad?: unknown, renk?: unknown } | null
+        switch (q?.tur) {
+          case 'duz': return dizge(q.metin)
+          case 'kalin': return <Text key={anahtar} bold>{dizge(q.metin)}</Text>
+          case 'kod': return <Text key={anahtar} mono>{dizge(q.metin)}</Text>
+          case 'baglanti': return <Link key={anahtar} href={dizge(q.adres)}>{dizge(q.metin)}</Link>
+          case 'rozet': {
+            // Rozetin adı her zaman yazılı: renk tek bilgi taşıyıcı değil.
+            const renk = dizge(q.renk)
+            const ad = dizge(q.ad)
+            if (!ROZET_RENKLERI.has(renk) || ad.length === 0) return bozuk()
+            return <Text key={anahtar} color={renk} inverse>{` ${ad} `}</Text>
+          }
+          default: return bozuk()
+        }
+      }
+      const satirlarCiz = (satirlar: unknown, anahtar: string) => {
+        if (!Array.isArray(satirlar) || satirlar.length === 0) return bozuk()
+        return (
+          <Box key={anahtar} flexDirection="column">
+            {satirlar.map((s: unknown, si) => {
+              const satir = s as { girinti?: unknown, isaret?: unknown, parcalar?: unknown } | null
+              if (!satir || !Array.isArray(satir.parcalar)) return bozuk()
+              const girinti = typeof satir.girinti === 'number' && Number.isFinite(satir.girinti) ? satir.girinti : bozuk()
+              const isaret = satir.isaret === null ? null : dizge(satir.isaret)
+              const sa = `${anahtar}s${si}`
+              const parcalar = satir.parcalar.map((p: unknown, pi) => parcaCiz(p, `${sa}p${pi}`))
+              const yazi = <Text key={sa}>{isaret ? [`${isaret} `, ...parcalar] : parcalar}</Text>
+              return girinti > 0
+                ? <Box key={`${sa}g`} paddingLeft={Math.min(GIRINTI_TAVANI, Math.ceil(girinti / 2))}>{yazi}</Box>
+                : yazi
+            })}
+          </Box>
+        )
+      }
+      const yaziCiz = (metin: string, anahtar: string) => {
+        try {
+          const sonuc = rozetBloklari(metin, { kalanRozet }) as unknown as { bloklar?: unknown, rozetSayisi?: unknown } | null
+          if (!sonuc || !Array.isArray(sonuc.bloklar) || sonuc.bloklar.length === 0 || typeof sonuc.rozetSayisi !== 'number' || !Number.isInteger(sonuc.rozetSayisi) || sonuc.rozetSayisi < 0) {
+            return [<Markdown key={anahtar} text={metin} />]
+          }
+          // Belirteçsiz parça tek Markdown bloğudur, anahtarı bugünküyle aynı: ağaç değişmez.
+          const cizim = sonuc.bloklar.map((b: unknown, bi) => {
+            const blok = b as { tur?: unknown, metin?: unknown, satirlar?: unknown } | null
+            const k = bi === 0 ? anahtar : `${anahtar}b${bi}`
+            if (blok?.tur === 'markdown') return <Markdown key={k} text={dizge(blok.metin)} />
+            if (blok?.tur === 'satirlar') return satirlarCiz(blok.satirlar, k)
+            return bozuk()
+          })
+          kalanRozet -= sonuc.rozetSayisi
+          return cizim
+        } catch {
+          return [<Markdown key={anahtar} text={metin} />]
+        }
       }
       const uye = memberOf(ayrintiAcik, e)
       const cevapUye = memberOf(verilenCevap, e)
@@ -230,7 +294,7 @@ export const kartKaydet = (on: On) => {
         <Box flexDirection="column" gap={1} width="100%">
           {plan.parcalar.map((p, i) => {
             if (p.tur === 'metin') {
-              return metinBol(p.metin).map((b, j) => (b.tur === 'kod' ? kodKutusu(b.kaynak, b.dil) : <Markdown key={`m${i}y${j}`} text={b.metin} />))
+              return metinBol(p.metin).flatMap((b, j) => (b.tur === 'kod' ? [kodKutusu(b.kaynak, b.dil)] : yaziCiz(b.metin, `m${i}y${j}`)))
             }
             const k = kaynakBul(durum.kaynaklar, p.pencere, p.kimlik, p.ajan)
             const istek = p.etiket !== 'BİLGİ' && k.dogrulandi

@@ -390,6 +390,415 @@ export function metinBol(metin) {
   return cikti;
 }
 
+// ---------------------------------------------------------------------
+// Kaynak etiketi rozetleri (docs/sozlesme-kaynak-rozeti.md). Yalnız kartlı yanıtın `yazı` parçasında; çizim kart.tsx'te.
+// Kuşkuda blok bugünkü gibi Markdown'a gider ve belirteç düz kalır. Tarama tek geçiş: geri izlemeli düzenli ifade yok (§3.5).
+// ---------------------------------------------------------------------
+
+/** Belirteçler tek yerde (§3.1). `renk` motorun tema anahtarı: kişinin temasını izler, ham renk kodu yok. */
+export const KAYNAK_ETIKETLERI = [
+  { belirtec: '[ölçüldü]', ad: 'ölçüldü', renk: 'success' },
+  { belirtec: '[çıkarım]', ad: 'çıkarım', renk: 'warning' },
+  { belirtec: '[doğrulanmadı]', ad: 'doğrulanmadı', renk: 'error' },
+];
+/** Yanıt başına en çok rozet (§3.3); kart.tsx yanıt genelindeki kalan hakkı bununla başlatır. */
+export const ROZET_TAVANI = 200;
+const BLOK_SATIR_TAVANI = 200;
+const SATIR_KOD_NOKTASI_TAVANI = 2_000;
+const SEKME_GIRINTI = 4;
+// Motorun `Link` adres sınırı 2 048; bunu aşan adres bağlantı olmaz, düz kalır (Ek 1 E1.7). UTF-16 birimi sayılır: vekil çift iki.
+const ADRES_TAVANI = 2_000;
+const HTTP = 'http://';
+const HTTPS = 'https://';
+
+/**
+ * @typedef {{ tur: 'duz' | 'kalin' | 'kod', metin: string } | { tur: 'baglanti', metin: string, adres: string } | { tur: 'rozet', ad: string, renk: string }} Parca
+ * @typedef {{ girinti: number, isaret: string | null, parcalar: Parca[] }} Satir
+ * @typedef {{ tur: 'markdown', metin: string } | { tur: 'satirlar', satirlar: Satir[] }} Blok
+ */
+
+/** Markdown'ın boş satırı: yalnız boşluk ve sekme. */
+const bosSatirMi = (s) => {
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s[i];
+    if (c !== ' ' && c !== '\t' && c !== '\r') return false;
+  }
+  return true;
+};
+
+/** Satır kod noktası tavanını aşıyor mu; kısa ya da çok uzun satırda saymadan karar verir. */
+const kodNoktasiAsar = (s) => {
+  if (s.length <= SATIR_KOD_NOKTASI_TAVANI) return false;
+  if (s.length > SATIR_KOD_NOKTASI_TAVANI * 2) return true;
+  let sayi = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const k = s.charCodeAt(i);
+    // Vekil çiftin ikinci yarısı ayrı sayılmaz.
+    if (k < 0xdc00 || k > 0xdfff) sayi += 1;
+  }
+  return sayi > SATIR_KOD_NOKTASI_TAVANI;
+};
+
+/**
+ * Satırın başı Markdown'ın düz paragraf ya da liste dışında bir yapısı mı (§3.3 koşul 2): başlık, tablo, alıntı, HTML, çit, yatay çizgi.
+ * Yalnız `=` ya da yalnız `-` taşıyan satır da (alt çizgili başlık) yapı sayılır: üstteki satır Markdown'da başlık olur.
+ * @param {string} g baştaki boşluklardan sonraki metin
+ */
+const yapiSatiriMi = (g) => {
+  const c = g[0];
+  if (c === undefined) return false;
+  if (c === '#' || c === '|' || c === '>' || c === '<') return true;
+  if (g.startsWith('```') || g.startsWith('~~~')) return true;
+  if (c === '-' || c === '*' || c === '_' || c === '=') {
+    // Yatay çizgi: aynı karakterden en az üç, arada yalnız boşluk. Alt çizgili başlık: aynı karakter bitişik, sonda boşluk.
+    let sayi = 0;
+    let bosluktanSonra = false;
+    let bitisik = true;
+    for (let i = 0; i < g.length; i += 1) {
+      const d = g[i];
+      if (d === c) { sayi += 1; if (bosluktanSonra) bitisik = false; continue; }
+      if (d === ' ' || d === '\t' || d === '\r') { bosluktanSonra = true; continue; }
+      return false;
+    }
+    if (c !== '=' && sayi >= 3) return true;
+    return (c === '=' || c === '-') && bitisik;
+  }
+  return false;
+};
+
+/**
+ * Satırı girinti, liste işareti ve içerik diye ayırır (§3.4 baş). Düz türde değilse null: blok dönüştürülmez (§3.3 koşul 2).
+ * @param {string} satir
+ * @returns {{ girinti: number, isaret: string | null, icerik: string } | null}
+ */
+function satirAyir(satir) {
+  let girinti = 0;
+  let i = 0;
+  while (i < satir.length && (satir[i] === ' ' || satir[i] === '\t')) {
+    girinti += satir[i] === '\t' ? SEKME_GIRINTI : 1;
+    i += 1;
+  }
+  const govde = satir.slice(i);
+  if (yapiSatiriMi(govde)) return null;
+  const c = govde[0];
+  if ((c === '-' || c === '*' || c === '+' || c === '•') && govde[1] === ' ') {
+    const icerik = govde.slice(2);
+    // İşaretin ardındaki yapı da (`- # başlık`, `- > alıntı`, liste içinde çit) Markdown'da biçimlenir: kuşkuda dokunulmaz.
+    return yapiSatiriMi(icerik) ? null : { girinti, isaret: '•', icerik };
+  }
+  let r = 0;
+  while (r < govde.length && r < 10 && govde[r] >= '0' && govde[r] <= '9') r += 1;
+  if (r >= 1 && r <= 9 && (govde[r] === '.' || govde[r] === ')') && govde[r + 1] === ' ') {
+    const icerik = govde.slice(r + 2);
+    return yapiSatiriMi(icerik) ? null : { girinti, isaret: govde.slice(0, r + 1), icerik };
+  }
+  // Liste işareti taşımayan dört boşluk ya da sekme girintisi Markdown'da kod bloğudur.
+  if (girinti >= 4) return null;
+  return { girinti, isaret: null, icerik: govde };
+}
+
+/** `i`'den başlayarak boşluk ve sekmeleri atlar. */
+const bosluguAtla = (s, i) => {
+  let k = i;
+  while (k < s.length && (s[k] === ' ' || s[k] === '\t')) k += 1;
+  return k;
+};
+const kesiciBasMi = (s, i) => s.startsWith('```', i) || s.startsWith('~~~', i) || s[i] === '<';
+
+/**
+ * Çit satırı ya da HTML bloğu mu (Ek 2 E2.1): satır başında, ya da liste işaretinden sonra, üç ters tırnak, üç tilde ya da `<`.
+ * Yazı parçasında kalan çit kapanmamıştır (`metinBol` kapanmışı ayırır), `<!--` gibi HTML de kapanışı uzakta olabilir:
+ * sonrası Markdown'da kod ya da gizli metindir. Kapanış aranmaz. İşaretten sonraki fazla boşluk da atlanır (temkinli yön).
+ * @param {string} satir
+ */
+const kesiciSatirMi = (satir) => {
+  const i = bosluguAtla(satir, 0);
+  if (kesiciBasMi(satir, i)) return true;
+  const c = satir[i];
+  if ((c === '-' || c === '*' || c === '+' || c === '•') && satir[i + 1] === ' ') return kesiciBasMi(satir, bosluguAtla(satir, i + 2));
+  let r = i;
+  while (r < satir.length && r - i < 10 && satir[r] >= '0' && satir[r] <= '9') r += 1;
+  if (r - i >= 1 && r - i <= 9 && (satir[r] === '.' || satir[r] === ')') && satir[r + 1] === ' ') return kesiciBasMi(satir, bosluguAtla(satir, r + 2));
+  return false;
+};
+
+/** `i` konumunda belirteç başlıyorsa onun kaydı. Harfi harfine karşılaştırma (§3.1). */
+const belirtecBul = (s, i) => {
+  for (const e of KAYNAK_ETIKETLERI) if (s.startsWith(e.belirtec, i)) return e;
+  return null;
+};
+
+const boslukMu = (c) => c.trim() === '';
+// Yalnız tek karakter sınıfı, niceleyici yok: doğrusallık bozulmaz (Ek 2 E2.2).
+const BICIM_KARAKTERI = /\p{Cf}/u;
+/** Adreste olamayacak karakter: U+0020 ve altı, U+007F-U+009F ya da biçim karakteri (sıfır genişlikli, yön değiştiren). */
+// En küçük biçim karakteri U+00AD: altındakiler için sınıf sınanmaz.
+const adresYasakMi = (kod) => kod <= 0x20 || (kod >= 0x7f && kod <= 0x9f) || (kod >= 0xad && BICIM_KARAKTERI.test(String.fromCodePoint(kod)));
+
+/**
+ * Satır içi çözümleme (§3.4): kod, rozet, kalın, bağlantı, düz. Tek geçiş: sonraki işaret konumları sağdan sola bir kez çıkarılır,
+ * köşeli parantez eşleri bir yığınla bir kez bulunur; her konuma sabit iş düşer. Hiçbir karakter kaybolmaz ya da çoğalmaz
+ * (yalnız işaretler düşer); dengesiz işaret düz kalır.
+ * @param {string} s
+ * @returns {Parca[]}
+ */
+function satirIciCoz(s) {
+  const n = s.length;
+  const tablo = () => new Int32Array(n + 1).fill(-1);
+  const tirnak = tablo();
+  const parKapa = tablo();
+  const parAc = tablo();
+  const bosluk = tablo();
+  const yildiz = tablo();
+  const yasak = tablo();
+  for (let k = n - 1; k >= 0; k -= 1) {
+    const c = s[k];
+    tirnak[k] = c === '`' ? k : tirnak[k + 1];
+    parKapa[k] = c === ')' ? k : parKapa[k + 1];
+    parAc[k] = c === '(' ? k : parAc[k + 1];
+    bosluk[k] = boslukMu(c) ? k : bosluk[k + 1];
+    yildiz[k] = c === '*' && s[k + 1] === '*' ? k : yildiz[k + 1];
+    // Vekil çift ilk yarısında bütün kod noktasıyla sınanır (etiket karakterleri U+E0020-U+E007F de `Cf`).
+    yasak[k] = adresYasakMi(/** @type {number} */ (s.codePointAt(k))) ? k : yasak[k + 1];
+  }
+  // Bağlantı metni iç içe köşeli parantez taşıyabilir (`[bak [ölçüldü]](adres)`): eşler dengeli sayılır.
+  const es = tablo();
+  /** @type {number[]} */
+  const yigin = [];
+  for (let k = 0; k < n; k += 1) {
+    if (s[k] === '[') yigin.push(k);
+    else if (s[k] === ']' && yigin.length > 0) es[/** @type {number} */ (yigin.pop())] = k;
+  }
+
+  /** @type {Parca[]} */
+  const parcalar = [];
+  let tampon = '';
+  let kalin = false;
+  let kalinBas = -1;
+  const bosalt = () => {
+    if (tampon) parcalar.push({ tur: kalin ? 'kalin' : 'duz', metin: tampon });
+    tampon = '';
+  };
+  /** `[metin](adres)` bağlantısı `i`'de başlıyorsa bitişinin bir ötesi, yoksa -1. Adres yalnız http(s), boşluksuz (§3.4). */
+  const baglantiBul = (i) => {
+    // Resim işareti biçimlenmez (§3.4 düz).
+    if (i > 0 && s[i - 1] === '!') return null;
+    const j = es[i];
+    if (j <= i + 1 || s[j + 1] !== '(') return null;
+    const k = parKapa[j + 2];
+    if (k < 0) return null;
+    if (bosluk[j + 2] >= 0 && bosluk[j + 2] < k) return null;
+    // Adres içinde açılan parantez eşlenmez: yarım adresle bağlantı kurulmasın.
+    if (parAc[j + 2] >= 0 && parAc[j + 2] < k) return null;
+    if (k - (j + 2) > ADRES_TAVANI) return null;
+    // Denetim ya da biçim karakteri taşıyan adres Link'e gitmez (Ek 2 E2.2).
+    if (yasak[j + 2] >= 0 && yasak[j + 2] < k) return null;
+    // Önek yerinde sınanır, adres yalnız bağlantı kurulunca kesilir: başarısız denemeler adresi yeniden kopyalamaz.
+    const onEk = s.startsWith(HTTPS, j + 2) ? HTTPS : s.startsWith(HTTP, j + 2) ? HTTP : null;
+    if (onEk === null || k - (j + 2) === onEk.length) return null;
+    return { metin: s.slice(i + 1, j), adres: s.slice(j + 2, k), son: k + 1 };
+  };
+
+  let i = 0;
+  while (i < n) {
+    const c = s[i];
+    if (c === '`') {
+      // Tek ters tırnak çifti; içi boş olamaz, içinde hiçbir şey aranmaz. Kapanmayan tırnak düz.
+      const j = tirnak[i + 1];
+      if (j > i + 1) {
+        bosalt();
+        parcalar.push({ tur: 'kod', metin: s.slice(i + 1, j) });
+        i = j + 1;
+        continue;
+      }
+      tampon += c;
+      i += 1;
+      continue;
+    }
+    // Hemen önünde ters bölü olan `[` ne rozet ne bağlantı başlatır, yazıldığı gibi kalır (Ek 1 E1.6, Ek 2 E2.3). Yalnız en yakın
+    // karaktere bakılır: çift ters bölü de başlatmaz. Başka kaçış çözülmez; ters bölü düz metinde kalır.
+    if (c === '[' && !(i > 0 && s[i - 1] === '\\')) {
+      // Bağlantı önce: Markdown `[ölçüldü](adres)` satırını bağlantı çizer; bağlantı metninde rozet aranmaz.
+      const b = baglantiBul(i);
+      if (b) {
+        bosalt();
+        parcalar.push({ tur: 'baglanti', metin: b.metin, adres: b.adres });
+        i = b.son;
+        continue;
+      }
+      const e = belirtecBul(s, i);
+      if (e) {
+        bosalt();
+        parcalar.push({ tur: 'rozet', ad: e.ad, renk: e.renk });
+        i += e.belirtec.length;
+        continue;
+      }
+      tampon += c;
+      i += 1;
+      continue;
+    }
+    if (c === '*' && s[i + 1] === '*') {
+      if (kalin && tampon === '' && parcalar.length === kalinBas + 1) {
+        // Boş kalın (`****x`): iki işaret de düz kalır, karakter kaybolmasın.
+        kalin = false;
+        kalinBas = -1;
+        tampon = '**';
+        i += 2;
+        continue;
+      }
+      if (kalin) {
+        bosalt();
+        // Açılış yer tutucusu düşer; arası kalın kalır.
+        parcalar.splice(kalinBas, 1);
+        kalin = false;
+        kalinBas = -1;
+        i += 2;
+        continue;
+      }
+      // Kalın ancak ileride içi boş olmayan bir kapanış varsa açılır; yoksa işaret düz kalır.
+      if (i + 3 <= n && yildiz[i + 3] >= 0) {
+        bosalt();
+        kalinBas = parcalar.length;
+        parcalar.push({ tur: 'duz', metin: '**' });
+        kalin = true;
+        i += 2;
+        continue;
+      }
+      tampon += '**';
+      i += 2;
+      continue;
+    }
+    tampon += c;
+    i += 1;
+  }
+  bosalt();
+  if (kalin) {
+    // Kapanmadı (kapanış kod ya da bağlantı içinde kaldı): yer tutucu düz `**` olarak kalır, arası düz.
+    for (let k = kalinBas; k < parcalar.length; k += 1) {
+      const p = parcalar[k];
+      if (p && p.tur === 'kalin') parcalar[k] = { tur: 'duz', metin: p.metin };
+    }
+  }
+  // Yan yana aynı türden yazı parçaları birleşir.
+  /** @type {Parca[]} */
+  const cikti = [];
+  for (const p of parcalar) {
+    const son = cikti[cikti.length - 1];
+    if (son && (p.tur === 'duz' || p.tur === 'kalin') && son.tur === p.tur) cikti[cikti.length - 1] = { tur: p.tur, metin: son.metin + p.metin };
+    else cikti.push(p);
+  }
+  return cikti;
+}
+
+/**
+ * Bloğu satırlara çevirir; üç koşuldan biri tutmazsa null (§3.3).
+ * @param {string[]} satirlar
+ * @param {number} bas
+ * @param {number} son dahil değil
+ * @param {number} kalan
+ * @returns {{ satirlar: Satir[], rozet: number } | null}
+ */
+function blokDonustur(satirlar, bas, son, kalan) {
+  if (kalan <= 0 || son - bas > BLOK_SATIR_TAVANI) return null;
+  let belirtecVar = false;
+  for (let i = bas; i < son && !belirtecVar; i += 1) {
+    const s = /** @type {string} */ (satirlar[i]);
+    belirtecVar = KAYNAK_ETIKETLERI.some((e) => s.includes(e.belirtec));
+  }
+  if (!belirtecVar) return null;
+  /** @type {{ girinti: number, isaret: string | null, icerik: string }[]} */
+  const ayrik = [];
+  for (let i = bas; i < son; i += 1) {
+    const s = /** @type {string} */ (satirlar[i]);
+    if (kodNoktasiAsar(s)) return null;
+    const a = satirAyir(s);
+    if (!a) return null;
+    ayrik.push(a);
+  }
+  let rozet = 0;
+  /** @type {Satir[]} */
+  const cikti = [];
+  for (const a of ayrik) {
+    const parcalar = satirIciCoz(a.icerik);
+    for (const p of parcalar) if (p.tur === 'rozet') rozet += 1;
+    cikti.push({ girinti: a.girinti, isaret: a.isaret, parcalar });
+  }
+  // Belirteç yalnız kodda ya da bağlantı metnindeyse çizilecek rozet yok: blok dokunulmadan kalır.
+  if (rozet === 0 || rozet > kalan) return null;
+  return { satirlar: cikti, rozet };
+}
+
+/**
+ * Kalan rozet hakkı: verilmezse tavan; tavanın üstü (sonsuz dahil) tavan; NaN, negatif, eksi sonsuz ve sayı olmayan sıfır
+ * (kuşkuda rozet yok; Ek 2 E2.4). Ondalık aşağı yuvarlanır.
+ */
+const kalanRozetOku = (secenek) => {
+  const k = secenek && typeof secenek === 'object' ? secenek.kalanRozet : undefined;
+  if (k === undefined || k === null) return ROZET_TAVANI;
+  if (typeof k !== 'number' || Number.isNaN(k) || k <= 0) return 0;
+  return k >= ROZET_TAVANI ? ROZET_TAVANI : Math.floor(k);
+};
+
+/**
+ * `yazı` parçasını Markdown bloklarına ve rozetli satır bloklarına ayırır (§3.3-§3.5). Atmaz; süre girdi uzunluğuyla doğrusal.
+ * Dönüştürülmeyen ardışık bloklar aralarındaki boş satırlarla tek `markdown` parçasında, girdideki hâliyle kalır.
+ * @param {string} yazi  metinBol'un `yazı` parçasının metni
+ * @param {{ kalanRozet?: number }} [secenek]  yanıt genelindeki kalan rozet hakkı (varsayılan 200)
+ * @returns {{ bloklar: Blok[], rozetSayisi: number }}
+ *   Blok = { tur: 'markdown', metin: string }
+ *        | { tur: 'satirlar', satirlar: Satir[] }
+ *   Satir = { girinti: number, isaret: string | null, parcalar: Parca[] }
+ *   Parca = { tur: 'duz' | 'kalin' | 'kod', metin: string }
+ *         | { tur: 'baglanti', metin: string, adres: string }
+ *         | { tur: 'rozet', ad: string, renk: string }
+ */
+export function rozetBloklari(yazi, secenek) {
+  if (typeof yazi !== 'string' || yazi.length === 0) return { bloklar: [], rozetSayisi: 0 };
+  /** @returns {{ bloklar: Blok[], rozetSayisi: number }} */
+  const dokunma = () => ({ bloklar: [{ tur: 'markdown', metin: yazi }], rozetSayisi: 0 });
+  try {
+    if (!KAYNAK_ETIKETLERI.some((e) => yazi.includes(e.belirtec))) return dokunma();
+    let kalan = kalanRozetOku(secenek);
+    if (kalan <= 0) return dokunma();
+    const satirlar = yazi.split('\n');
+    /** @type {Blok[]} */
+    const bloklar = [];
+    let rozetSayisi = 0;
+    // Dönüştürülmeyen satır aralığı [mdBas, mdSon): blokların girdideki metni, aradaki boş satırlarla.
+    let mdBas = -1;
+    let mdSon = -1;
+    const mdBosalt = () => {
+      if (mdBas >= 0) bloklar.push({ tur: 'markdown', metin: satirlar.slice(mdBas, mdSon).join('\n') });
+      mdBas = -1;
+    };
+    // Çit ya da HTML bloğu görülünce bu bloktan sonrası Markdown'da kalır (Ek 2 E2.1); önceki bloklar etkilenmez.
+    let kesildi = false;
+    let i = 0;
+    while (i < satirlar.length) {
+      if (bosSatirMi(/** @type {string} */ (satirlar[i]))) { i += 1; continue; }
+      let j = i;
+      while (j < satirlar.length && !bosSatirMi(/** @type {string} */ (satirlar[j]))) j += 1;
+      if (!kesildi) for (let k = i; k < j && !kesildi; k += 1) kesildi = kesiciSatirMi(/** @type {string} */ (satirlar[k]));
+      const d = kesildi ? null : blokDonustur(satirlar, i, j, kalan);
+      if (d) {
+        mdBosalt();
+        bloklar.push({ tur: 'satirlar', satirlar: d.satirlar });
+        kalan -= d.rozet;
+        rozetSayisi += d.rozet;
+      } else {
+        if (mdBas < 0) mdBas = i;
+        mdSon = j;
+      }
+      i = j;
+    }
+    if (rozetSayisi === 0) return dokunma();
+    mdBosalt();
+    return { bloklar, rozetSayisi };
+  } catch {
+    return dokunma();
+  }
+}
+
 /**
  * Bant rengi kırmızıya yakınsa açılır: kırmızı "senden bir şey isteniyor" demek, iş rengi onunla karışmasın (4 Kas gerçek deneme).
  * Yalnız kartta; sitedeki iş rengi değişmez.
