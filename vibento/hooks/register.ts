@@ -14,7 +14,14 @@ import { SURUM, sunucuAdresi } from './esleme-mantik.mjs'
 import { KURULU_KAYDI, kuruluSurumOku, surumGecerli, surumSatiri } from './surum-mantik.mjs'
 import { acilisCiktisi, pencereMesajiMetni, istemSinifi, ideBaglamiSoy } from './olay-mantik.mjs'
 import { KART_DEPO_ANAHTARI, acikSoruGuncelle, kartDurumu, kartPencereOku, kartPlani, sonKartlarOku } from './kart-mantik.mjs'
-import { kartKaydet } from './kart.tsx'
+import { kartKaydet, seritKaydet } from './kart.tsx'
+// 0.1.33 (`docs/sozlesme-esitleme-kapsami.md` §3): klasör kapısı. KAPALI pencereden makineden hiçbir şey çıkmaz (eşleme uçları hariç).
+// 0.1.33 (§3.12-1): karar pencerenin AÇILDIĞI klasöre göre verilir (oturum kökü; `adayKlasor`), oturum içinde değişmez.
+import { adayKlasor, kararKlasoru, klasorKapisi, klasorKapisiYerel, klasorSunucusu, pencereKapisi } from './klasor.ts'
+import {
+  KLASOR_DEPO_ANAHTARI, LISTE_DEPO_ANAHTARI, ertelemeAnahtari, ertelendiMi, kapaliAcilisSatiri, kararKlasoruAnahtari, klasorKomutu,
+  klasorRetMetni,
+} from './klasor-mantik.mjs'
 import { atom, read, update } from 'claude-code'
 import { kapiAnahtari, kapiHazirla, kapiKarari, onayKarariAyikla, onayKarariMesaji, mesajGecerli } from './kapi-mantik.mjs'
 import { aracKimligiGirdisi, izinVerilirMi, vibentoAracAdi, turAnahtari, turKimligiGecerli, kanitAnahtari, kanitSurumuOku } from './kimlik-mantik.mjs'
@@ -22,7 +29,7 @@ import { adKaydiKur, adKaydiOku, adListesiAnahtari, adListesiIstenirMi, sozAlanl
 import { durumSatiri, vekaletBitisAl, vekaletParcasi } from './vekalet-mantik.mjs'
 import { eslemeKur, type Baglanti } from './esleme.ts'
 import { olayKur } from './olay.ts'
-import { senkKur, istekYap, type Istek } from './senk.ts'
+import { senkKur, istekYap, KLASOR_KAPALI_HATASI, type Istek } from './senk.ts'
 import { altAjanEsitle } from './altajan.ts'
 import { uyandirmaKur } from './uyandirma.ts'
 import { arkaPlanKur } from './arka-plan.ts'
@@ -100,7 +107,9 @@ const surumGoster = async (io: Io, raf: string | null, vekalet: string | null) =
 
 export const register: Register = (on, options) => {
   kartKaydet(on)
+  seritKaydet(on)
   const sunucu = sunucuAdresi(options.sunucu)
+  klasorSunucusu(sunucu)
   const esleme = eslemeKur(sunucu)
   const olaylar = olayKur(sunucu)
   const senk = senkKur(sunucu)
@@ -191,6 +200,52 @@ export const register: Register = (on, options) => {
     return altinSonucu(() => next(e))
   })
 
+  // 0.1.33 (eşitlemenin kapsamı §3.6): `/vibento-klasorler` bu oturum için kaydedilir (yeniden yüklemede de; motor kaydı yeniler). Ağ yok.
+  on('session.start', async ($, e, next) => {
+    try {
+      await $.command.register({
+        name: 'vibento-klasorler',
+        description: 'Vibento: bu bilgisayarda bağlanan ve sorulmayacak klasörler (listele, kaldır, çevir)',
+        argumentHint: '[kaldir <no|yol> | cevir <no|yol> | bagla [yol] | sorma [yol]]',
+      })
+    } catch { /* komut kaydedilemezse şerit yine çalışır */ }
+    return next(e)
+  }).catch(async ($, e, next) => {
+    await hataYaz({ depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v) }, await $.session.id().catch(() => null), 'session.start', next.error, next.called)
+    return altinSonucu(() => next(e))
+  })
+
+  // 0.1.33 (§3.6, §3.8 madde 4): komut kararları listeler, kaldırır, çevirir. Karar YALNIZ istem kutusundan (motorun `composer` damgası)
+  // gelen çalıştırmada yazılır: modelin, başka eklentinin, uzaktan ya da zamanlanmış bir çalıştırmanın yazma yolu yoktur. Ağ yok.
+  // Başka komutlara dokunulmaz (eşleşmeyen ad aynen geçer).
+  on('command.run', async ($, e, next) => {
+    if (e.command !== 'vibento-klasorler') return next(e)
+    try {
+      // "Bu pencerenin klasörü" = pencerenin karar klasörü (açıldığı klasör; §3.12-1), oturumun o anki klasörü değil.
+      const pencere = await pencereKapisi({ depoOku: (a) => $.store.get(a), kok: () => $.session.root(), cwd: () => $.session.cwd(), oturum: () => $.session.id() })
+      const cwd = pencere.klasor
+      const oturum = pencere.oturum
+      const depo = await $.store.get(KLASOR_DEPO_ANAHTARI)
+      const liste = await $.store.get(LISTE_DEPO_ANAHTARI)
+      const eAnahtar = ertelemeAnahtari(oturum)
+      const ertelendi = eAnahtar ? ertelendiMi(await $.store.get(eAnahtar), cwd) : false
+      const sonuc = klasorKomutu({
+        args: e.args, depo, liste, cwd, ertelendi, yazabilir: e.origin?.kind === 'composer',
+        zaman: new Date(await $.clock.now()).toISOString(),
+      })
+      if (sonuc.depo !== undefined) {
+        await $.store.set(KLASOR_DEPO_ANAHTARI, sonuc.depo)
+        try { $.ui.invalidate('ui.render') } catch { /* görünüm */ }
+      }
+      return { text: sonuc.metin, isTextDisplayOnly: true as const }
+    } catch {
+      return { text: 'Vibento: klasör kararları okunamadı ya da yazılamadı; hiçbir şey değişmedi.', isTextDisplayOnly: true as const }
+    }
+  }).catch(async ($, e, next) => {
+    await hataYaz({ depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v) }, await $.session.id().catch(() => null), 'command.run', next.error, next.called)
+    return altinSonucu(() => next(e))
+  })
+
   on('classic.SessionStart', async ($, e, next) => {
     const r = await next(e)
     const io: Io = {
@@ -206,6 +261,7 @@ export const register: Register = (on, options) => {
       dosyaYaz: (y, m) => $.fs.write(y, m),
       dosyaOku: async (y) => String(await $.fs.read(y)),
       mcpBagla: async () => { await $.mcp.connect('vibento') },
+      oturumKoku: () => $.session.root(),
       surec: (argv, cwd, env) => $.process.spawn({ argv, cwd, env }) as unknown as Surec,
       // Motor kuralı: `$.env.get` sabit ad ister; arka planın okuduğu iki ad burada sayılır.
       ortam: async (ad) => (ad === 'CLAUDE_CODE_EXECPATH' ? $.env.get('CLAUDE_CODE_EXECPATH') : ad === 'VIBENTO_ARKA_PLAN' ? $.env.get('VIBENTO_ARKA_PLAN') : null),
@@ -221,9 +277,17 @@ export const register: Register = (on, options) => {
       if (kod) return bagla(r, kod)
       const bagli = await esleme.baglantiOku(io)
       if (!bagli) return r
+      // 0.1.33 (eşitlemenin kapsamı §3.2-§3.3): klasör kapısı, ağdan ÖNCE (iş klasörü listesi burada tazelenir; liste ucu klasör almaz).
+      // KAPALI pencerede olay gitmez, kuyruğa da yazılmaz, yoklayıcılar başlamaz, açılış bağlamı gelmez: eklenti yerelde TEK satır ekler.
+      // Şerit (kart.tsx) liste tazelendiği için yeniden çizilir.
+      // Yeni pencere (açılış, sürdürme) karar klasörünü oturum köküyle yeniler; daraltma ve temizleme saklı değeri korur (§3.12-1).
+      const yeniPencere = e.source === 'startup' || e.source === 'resume'
+      const klasor = await klasorKapisi(io, await adayKlasor(io, e.cwd), e.session_id, { yeniPencere })
+      try { $.ui.invalidate('ui.render') } catch { /* görünüm */ }
+      if (klasor.durum !== 'acik') return bagla(r, kapaliAcilisSatiri(klasor, await kararKlasoru(io, null, e.session_id)))
       // 0.1.26 (D2b): açılışta ad listesi her zaman istenir (klasörün öbür pencereleri; istem metni bununla yerelde eşleştirilir).
       // 0.1.26 (D2d madde 4): Vekâlet göstergesinin bitişi de her açılışta istenir; yanıt yalnız satıra gider.
-      const { y, k } = await ilet(io, bagli, e as unknown as Record<string, unknown>, { ad_listesi_iste: true, vekalet_iste: true })
+      const { y, k } = await ilet(io, bagli, e as unknown as Record<string, unknown>, { ad_listesi_iste: true, vekalet_iste: true, klasor_karari: klasor.kaynak })
       if (y !== 'reddedildi') vekaletKaydet(y.govde)
       await surumGoster(io, rafSurum, vekaletBitis)
       // Anahtar reddedildi: pencere sessizce kopmasın, kod bu açılışta gelsin (eskiden ikinci bir konuşma gerekiyordu; 2 Kas ölçüldü).
@@ -270,6 +334,7 @@ export const register: Register = (on, options) => {
       dosyaYaz: (y, m) => $.fs.write(y, m),
       dosyaOku: async (y) => String(await $.fs.read(y)),
       mcpBagla: async () => { await $.mcp.connect('vibento') },
+      oturumKoku: () => $.session.root(),
       durum: (t) => $.ui.status(t),
     }
     // Her istemde: güncelleme bu arada indiyse satır "yeniden yükle" der (tek küçük dosya okuması).
@@ -287,10 +352,14 @@ export const register: Register = (on, options) => {
       const not = await esleme.istem(io)
       const k = await esleme.baglantiOku(io)
       if (!k) return bagla(r, not)
+      // 0.1.33 (eşitlemenin kapsamı §3.2-§3.3): klasör kapısı, ağdan ÖNCE. KAPALI pencerede istem geçer (yazmayı engellemez) ama hiçbir şey
+      // gitmez; bu pencerenin uyandırma yoklaması da durur (oturum içinde bağlı olmayan klasöre geçilmiş olabilir).
+      const klasor = await klasorKapisi(io, await adayKlasor(io, e.cwd), e.session_id)
+      if (klasor.durum !== 'acik') { uyandirma.durdur(e.session_id); return bagla(r, not) }
       // Ad kapısı (sözleşme ad-kapisi §4) ve onay kararı (onay-talebi Ek 5 E5.2): metin gitmez, yalnız kapı kimliği / karar.
       const kAnahtar = kapiAnahtari(e.session_id)
       const hazir = kapiHazirla(e.prompt, kAnahtar ? await io.depoOku(kAnahtar) : null, kAnahtar)
-      const ek: Record<string, unknown> = {}
+      const ek: Record<string, unknown> = { klasor_karari: klasor.kaynak }
       if (hazir.onay) ek.kapi_onay = hazir.onay
       const karar = istemSinifi(e.prompt) === 'insan' ? onayKarariAyikla(ideBaglamiSoy(e.prompt)) : null
       if (karar) ek.onay_karari = karar
@@ -346,6 +415,12 @@ export const register: Register = (on, options) => {
     const r = await next(e)
     try {
       if (vibentoAracAdi(e.tool) === null) return r
+      // 0.1.33 (eşitlemenin kapsamı §3.3, §3.12-1/4/7): KAPALI klasörde Vibento aracı reddedilir; ağ yok, depo yalnız okunur (değişmez 14).
+      // Karar pencerenin açıldığı klasörle verilir. Klasör ya da oturum okunamazsa da ret; kapı alttaki sonuçtan ÖNCE gelir, alt (`next`)
+      // düştüyse de KAPALI pencerede araç reddedilir. Neden cümlesi kullanıcıya bağlama yolunu söyletir (`sorma`da komut, öbürlerinde şerit).
+      const pencere = await pencereKapisi({ depoOku: (a) => $.store.get(a), kok: () => $.session.root(), cwd: () => $.session.cwd(), oturum: () => $.session.id() })
+      if (pencere.sonuc.durum !== 'acik') return r?.deny ? r : { deny: klasorRetMetni(pencere.sonuc, pencere.klasor) }
+      if (r === undefined) return r
       const { tool: _arac, tool_use_id: _kimlik, agentId: _ajan, ...girdi } = e as unknown as Record<string, unknown>
       const k = await $.store.get('vibento.baglanti') as { token?: unknown } | undefined
       const jeton = typeof k?.token === 'string' ? k.token : null
@@ -373,9 +448,13 @@ export const register: Register = (on, options) => {
     const oturumKimligi = await $.session.id().catch(() => null)
     await hataYaz({ depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v) }, oturumKimligi, 'classic.PreToolUse', next.error, next.called)
     const r = await altinSonucu(() => next(e))
-    if (r === undefined) return r
     try {
       if (vibentoAracAdi(e.tool) === null) return r
+      // 0.1.33: klasör kapısı gövdedekiyle BİREBİR (yalnız okuma; kapıda da ağ yok). Alt düştüyse (`r` yok) KAPALI pencerede yine ret
+      // (§3.12-4); AÇIK pencerede bugünkü gibi motorun kararına bırakılır.
+      const pencere = await pencereKapisi({ depoOku: (a) => $.store.get(a), kok: () => $.session.root(), cwd: () => $.session.cwd(), oturum: () => $.session.id() })
+      if (pencere.sonuc.durum !== 'acik') return r?.deny ? r : { deny: klasorRetMetni(pencere.sonuc, pencere.klasor) }
+      if (r === undefined) return r
       const { tool: _arac, tool_use_id: _kimlik, agentId: _ajan, ...girdi } = e as unknown as Record<string, unknown>
       const k = await $.store.get('vibento.baglanti') as { token?: unknown } | undefined
       const jeton = typeof k?.token === 'string' ? k.token : null
@@ -410,6 +489,7 @@ export const register: Register = (on, options) => {
       dosyaYaz: (y, m) => $.fs.write(y, m),
       dosyaOku: async (y) => String(await $.fs.read(y)),
       mcpBagla: async () => { await $.mcp.connect('vibento') },
+      oturumKoku: () => $.session.root(),
       surec: (argv, cwd, env) => $.process.spawn({ argv, cwd, env }) as unknown as Surec,
       ortam: async (ad) => (ad === 'CLAUDE_CODE_EXECPATH' ? $.env.get('CLAUDE_CODE_EXECPATH') : ad === 'VIBENTO_ARKA_PLAN' ? $.env.get('VIBENTO_ARKA_PLAN') : null),
       durum: (t) => $.ui.status(t),
@@ -417,7 +497,11 @@ export const register: Register = (on, options) => {
     try {
       const bagli = await esleme.baglantiOku(io)
       if (!bagli) return r
-      const { y, k } = await ilet(io, bagli, e as unknown as Record<string, unknown>)
+      // 0.1.33 (eşitlemenin kapsamı §3.3): klasör kapısı, ağdan ÖNCE. KAPALI pencerede olay, eşitleme (ofset sorgusu dahil), alt ajan
+      // eşitlemesi ve iki yoklayıcı yok; bu pencerenin uyandırma yoklaması durur.
+      const klasor = await klasorKapisi(io, await adayKlasor(io, e.cwd), e.session_id)
+      if (klasor.durum !== 'acik') { uyandirma.durdur(e.session_id); return r }
+      const { y, k } = await ilet(io, bagli, e as unknown as Record<string, unknown>, { klasor_karari: klasor.kaynak })
       if (y === 'reddedildi') return r
       // Kanca yanıtı raftaki sürümü taşır: satır tur bitince de tazelenir (yeniden yüklenen pencere ilk turunda "güncel"i görür).
       // Vekâlet parçası burada yalnız son bilinen değerle yeniden çizilir (Stop yanıtından değer alınmaz; süresi dolduysa düşer).
@@ -429,8 +513,11 @@ export const register: Register = (on, options) => {
       // yeniden yüklenen pencere iş sormuyor, sürümünü de bildirmiyordu. `basla` tek seferliktir (zaten çalışıyorsa bir şey yapmaz), arka plan
       // oturumunun kendisinde başlamaz.
       void arkaPlan.basla(io, k.token, e.session_id)
+      // Alt ajan eşitlemesi de kapıya bağlı (eskiden eşitlemenin sonucuna bakmadan koşuyordu): eşitleme klasörü kapalı bulduysa koşmaz,
+      // koşarsa ofset sorgusundan önce kapıyı yeniden sorar (bu arada karar kaldırılmış olabilir).
       void senk.senkYap(io, k.token, e.transcript_path, e.session_id, e.cwd, 20_000)
-        .then(() => altAjanEsitle(io, istek, k.token, e.transcript_path, e.session_id, 15_000))
+        .then((ozet) => (ozet.hata === KLASOR_KAPALI_HATASI ? undefined : altAjanEsitle(io, istek, k.token, e.transcript_path, e.session_id, 15_000,
+          async () => (await klasorKapisiYerel(io, e.cwd, e.session_id)).durum === 'acik')))
       // Düğme yalnız son yanıtın sorusunda (kart-mantik dugmeIzni).
       try {
         const plan = kartPlani(e.last_assistant_message)
@@ -475,13 +562,15 @@ export const register: Register = (on, options) => {
       dosyaYaz: (y, m) => $.fs.write(y, m),
       dosyaOku: async (y) => String(await $.fs.read(y)),
       mcpBagla: async () => { await $.mcp.connect('vibento') },
+      oturumKoku: () => $.session.root(),
     }
     await hataYaz(io, e.session_id, 'classic.Stop', next.error, next.called)
     // İşçi yenilendiyse eklentinin zamanlayıcıları da gitti: pencere boşa düşerken uyandırma yoklaması yeniden kurulur (yalnız zamanlayıcı;
     // bu kapıda ağ yok). Tur sonu olayı sunucuya gitmemiş olabilir: yeniden gönderilmez, sıradaki olay olağan yoldan gider.
+    // 0.1.33: yoklayıcı yalnız AÇIK klasörde yeniden kurulur (ağsız depo kapısı; okunamazsa kurulmaz).
     try {
       const bagli = await esleme.baglantiOku(io)
-      if (bagli) uyandirma.basla(io, bagli.token, e.session_id)
+      if (bagli && (await klasorKapisiYerel(io, await adayKlasor(io, e.cwd), e.session_id)).durum === 'acik') uyandirma.basla(io, bagli.token, e.session_id)
     } catch { /* yoklama sonraki tur sonunda başlar */ }
     return altinSonucu(() => next(e))
   })
@@ -501,11 +590,16 @@ export const register: Register = (on, options) => {
       dosyaYaz: (y, m) => $.fs.write(y, m),
       dosyaOku: async (y) => String(await $.fs.read(y)),
       mcpBagla: async () => { await $.mcp.connect('vibento') },
+      oturumKoku: () => $.session.root(),
     }
     try {
       const k = await esleme.baglantiOku(io)
-      if (k && (await olaylar.ilet(io, k, e as unknown as Record<string, unknown>)) === 'reddedildi') await esleme.jetonReddedildi(io, k.token)
-      else if (k) void senk.senkYap(io, k.token, e.transcript_path, e.session_id, e.cwd, 20_000)
+      // 0.1.33 (eşitlemenin kapsamı §3.3): klasör kapısı, ağdan ÖNCE; KAPALI pencerede olay ve eşitleme yok.
+      const klasor = k ? await klasorKapisi(io, await adayKlasor(io, e.cwd), e.session_id) : null
+      if (k && klasor?.durum === 'acik') {
+        if ((await olaylar.ilet(io, k, e as unknown as Record<string, unknown>, { klasor_karari: klasor.kaynak })) === 'reddedildi') await esleme.jetonReddedildi(io, k.token)
+        else void senk.senkYap(io, k.token, e.transcript_path, e.session_id, e.cwd, 20_000)
+      }
     } catch {
       // fail-open
     }
@@ -533,6 +627,7 @@ export const register: Register = (on, options) => {
       dosyaYaz: (y, m) => $.fs.write(y, m),
       dosyaOku: async (y) => String(await $.fs.read(y)),
       mcpBagla: async () => { await $.mcp.connect('vibento') },
+      oturumKoku: () => $.session.root(),
     }
     try {
       // Değişmez 10: ad kapısının yerel adımı oturum kapanınca silinir.
@@ -540,13 +635,19 @@ export const register: Register = (on, options) => {
       if (kAnahtar) await io.depoSil(kAnahtar)
       // 0.1.26 (güvenlik taraması 13 Kas B8): oturumun ad listesi, tur kimliği ve kanıt sürümü kaydı da silinir (depo büyümesin; devam
       // eden oturum açılışta listeyi ve sürümü yeniden alır, tur kimliğini ilk istem yazar).
-      for (const anahtar of [adListesiAnahtari(e.session_id), turAnahtari(e.session_id), kanitAnahtari(e.session_id)]) {
+      // 0.1.33: kapı ertelemeden ÖNCE okunur ("Şimdi değil" yalnız KAPALI nedenini değiştirir, AÇIK yapmaz); erteleme kaydı da silinir
+      // ("Şimdi değil" kalıcı değil: aynı klasörde açılan sonraki pencere yeniden sorar). Kapanışın kısa bütçesinde liste çekilmez:
+      // ağsız depo kapısı. KAPALI pencerede olay ve eşitleme yok.
+      const k = await esleme.baglantiOku(io)
+      const klasor = k ? await klasorKapisiYerel(io, await adayKlasor(io, e.cwd), e.session_id) : null
+      // Pencerenin karar klasörü de silinir (§3.12-1): aynı oturum yeniden açılırsa açıldığı klasörle yeniden saptanır.
+      for (const anahtar of [adListesiAnahtari(e.session_id), turAnahtari(e.session_id), kanitAnahtari(e.session_id), ertelemeAnahtari(e.session_id),
+        kararKlasoruAnahtari(e.session_id)]) {
         if (anahtar) await io.depoSil(anahtar).catch(() => {})
       }
-      const k = await esleme.baglantiOku(io)
       // Kapanışta kısa bütçe (bugünkü kanca 1 sn): kalan, bir sonraki açılışın Stop'unda sunucunun ofsetinden sürer. Anahtar reddedildiyse iş de
       // sonraki açılışa kalır: kapanan pencereyi bekletmeye değmez, kopma duyurusunu görecek kimse yok.
-      if (k && (await olaylar.ilet(io, k, e as unknown as Record<string, unknown>)) !== 'reddedildi') await senk.senkYap(io, k.token, e.transcript_path, e.session_id, e.cwd, 1_500)
+      if (k && klasor?.durum === 'acik' && (await olaylar.ilet(io, k, e as unknown as Record<string, unknown>, { klasor_karari: klasor.kaynak })) !== 'reddedildi') await senk.senkYap(io, k.token, e.transcript_path, e.session_id, e.cwd, 1_500)
     } catch {
       // fail-open
     }

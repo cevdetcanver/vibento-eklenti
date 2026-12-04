@@ -16,6 +16,8 @@ import {
   silinecekMi, silmeKomutu, sonucAyristir, transkriptAdaylari, yerelIkililer, yoklayanKarari,
 } from './arka-plan-mantik.mjs'
 import { BAGLANTI_ANAHTARI, SURUM } from './esleme-mantik.mjs'
+import { klasorKarariVer, type KlasorKapisi } from './klasor.ts'
+import { ARKA_PLAN_KAPALI_NEDENI } from './klasor-mantik.mjs'
 
 type Is = { id: string; tur: string; klasor: string; dis_seans_id: string; ad: string; model: string; tur_usd: number; butce_usd: number; amac?: string | null; yeni_konusma?: boolean; ana_oturumlar?: string[] }
 type Zamanlayici = { cancel(): void }
@@ -67,7 +69,11 @@ export async function transkriptSil(io: Io, senkYap: SenkYap | undefined, token:
   return silinen
 }
 
-export function arkaPlanKur(istek: Istek, senkYap?: SenkYap) {
+/**
+ * `kapi` (0.1.33, eşitlemenin kapsamı §3.2): arka plan pencereleri için ayrıcalık YOK. İşin klasörü (sunucu verir; bir iş kök yolunun
+ * altında olmak zorunda değil) bu bilgisayarda AÇIK değilse iş başlatılmaz, sunucuya yalnız "klasör bağlı değil" bitişi gider (içerik yok).
+ */
+export function arkaPlanKur(istek: Istek, senkYap?: SenkYap, kapi: KlasorKapisi = klasorKarariVer) {
   let saat: Zamanlayici | null = null
   let aktif = false
   let kapaliyaKadar = 0
@@ -146,6 +152,10 @@ export function arkaPlanKur(istek: Istek, senkYap?: SenkYap) {
     let kira: Zamanlayici | null = null
     let bekci: Zamanlayici | null = null
     try {
+      // Klasör kapısı ilk adım: kapı atarsa da KAPALI sayılır (hiçbir hata kolu süreci başlatmaz).
+      let klasorAcik = false
+      try { klasorAcik = (await kapi(io, is.klasor, null)).durum === 'acik' } catch { klasorAcik = false }
+      if (!klasorAcik) { await kisaBitir(io, token, is.id, 'atlandi', ARKA_PLAN_KAPALI_NEDENI); return }
       if (await acikMi(io, is.dis_seans_id)) { await kisaBitir(io, token, is.id, 'atlandi', 'acik'); return }
       // A1c: hafif iş yeni kimlikle açılır; bölümün ana penceresi bu makinede açıksa aynı mesajı o işler → iki oturum koşmaz.
       for (const ana of anaOturumlar(is)) {

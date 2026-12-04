@@ -20,6 +20,9 @@ export const HATA_KANCALARI = Object.freeze([
   'turn.start', 'turn.complete',
   'classic.SessionStart', 'classic.UserPromptSubmit', 'classic.PreToolUse', 'classic.Stop', 'classic.PreCompact', 'classic.SessionEnd',
   'ui.render.UserMessage', 'ui.render.AssistantMessage',
+  // 0.1.33 (eşitlemenin kapsamı K1): klasör şeridi (istem kutusunun üstü), `/vibento-klasorler` komutunun kaydı ve çalıştırılması.
+  // Sunucunun listesi (`src/lib/kanca-hatasi.mjs`) aynı üç adı taşır; `tests/kanca-hatasi.test.mjs` iki listenin eşitliğini sınar.
+  'ui.render.AbovePrompt', 'session.start', 'command.run',
 ]);
 export const HATA_TURLERI = Object.freeze(['throw', 'timeout']);
 export const HATA_SINIFLARI = Object.freeze(['isci_takildi', 'isci_kayboldu', 'sure', 'bicim', 'diger']);

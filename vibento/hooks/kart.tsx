@@ -11,8 +11,12 @@ import { atom, memberOf, read, update } from 'claude-code'
 import type { On } from 'claude-code'
 import { KART_DEPO_ANAHTARI, KAYNAK_ETIKETLERI, NEDEN_BICIM, ROZET_TAVANI, ajanGoster, bantRengi, dugmeIzni, dugmeYokNedeni, duzMetin, kartAnahtari, kartDugmeIzni, kartPlani, kaynakBul, metinBol, rozetBloklari, soruGirisi, temizGoster, toplamCevap } from './kart-mantik.mjs'
 import { uyandirmaMetniMi } from './olay-mantik.mjs'
-import { sunucuAdresi } from './esleme-mantik.mjs'
+import { BAGLANTI_ANAHTARI, sunucuAdresi } from './esleme-mantik.mjs'
 import { altinSonucu, hataYaz } from './hata.ts'
+import {
+  GENIS_SERIT_ACIKLAMASI, KLASOR_DEPO_ANAHTARI, SERIT_ACIKLAMASI, baglanabilirMi, ertelemeAnahtari, ertelemeEkle, genisSeritBasligi, kararYaz, seritBasligi,
+} from './klasor-mantik.mjs'
+import { pencereKapisi } from './klasor.ts'
 
 const ISTEK_ZEMINI = 'diffRemovedDimmed'
 const BANT_YAZISI = '#10241c'
@@ -382,6 +386,77 @@ export const kartKaydet = (on: On) => {
     }
   }).catch(async ($, e, next) => {
     await hataYaz({ depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v) }, await $.session.id().catch(() => null), 'ui.render.AssistantMessage', next.error, next.called)
+    return altinSonucu(() => next(e))
+  })
+}
+
+// =====================================================================
+// Klasör şeridi (0.1.33; eşitlemenin kapsamı §3.4, §3.9): istem kutusunun üstünde, yalnız bağlantı varsa ve pencerenin klasör durumu
+// `soru: true` ise (bağlı değil ya da karar okunamadı). Soruyu eklenti sorar, model değil: token harcamaz, yazmayı engellemez.
+// Düğmeler YALNIZ yerel karar yazar (ağ yok): "Bağla" ve "Bu klasörü sorma" kalıcı kararı (`kararYaz`), "Şimdi değil" yalnız bu
+// pencerenin ertelemesini. Kararı ajanın, başka pencerenin ya da sunucunun yazabileceği bir yol yoktur: tek yazıcı insanın basışıdır
+// (ve `/vibento-klasorler`, yalnız istem kutusundan). Herhangi bir hatada şerit çizilmez; pencere KAPALI kalır (kancalar kendi kapısına bakar).
+// =====================================================================
+export const seritKaydet = (on: On) => {
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    try {
+      // Anket şeridi tutuyorsa yol verilir.
+      if (e.props.hasSurvey) return next(e)
+      const baglanti = await $.store.get(BAGLANTI_ANAHTARI) as { token?: unknown } | undefined
+      if (typeof baglanti?.token !== 'string' || baglanti.token.length === 0) return next(e)
+      // Karar ve gösterim pencerenin KARAR klasörüyle (açıldığı klasör; §3.12-1); okunamazsa şerit çizilmez, pencere KAPALI kalır.
+      const pencere = await pencereKapisi({ depoOku: (k) => $.store.get(k), kok: () => $.session.root(), cwd: () => $.session.cwd(), oturum: () => $.session.id() })
+      const cwd = pencere.klasor
+      const oturum = pencere.oturum
+      const durum = pencere.sonuc
+      if (cwd === null || durum.durum !== 'kapali' || !durum.soru) return next(e)
+      // Geniş klasör bağlanamaz (§3.12-2): ayrı metin, yalnız "Şimdi değil" ve "Bu klasörü sorma".
+      const genis = !baglanabilirMi(cwd)
+      const { Box, Text, Button } = $.ui.resolve(e)
+
+      const kararVer = async (karar: 'bagli' | 'sorma') => {
+        try {
+          const depo = await $.store.get(KLASOR_DEPO_ANAHTARI)
+          const yeni = kararYaz(depo, cwd, karar, new Date(await $.clock.now()).toISOString())
+          if (yeni === depo) throw new Error('karar')
+          await $.store.set(KLASOR_DEPO_ANAHTARI, yeni)
+          $.ui.invalidate('ui.render')
+          await $.ui.toast(karar === 'bagli'
+            ? 'Vibento: klasör bağlandı. Bu pencere bir sonraki adımdan itibaren gönderir.'
+            : genis
+              ? 'Vibento: bu klasör sorulmayacak (yalnız klasörün kendisi; alt klasörlerinde yine sorulur).'
+              : 'Vibento: bu klasör sorulmayacak; buradan Vibento\'ya hiçbir şey gitmez.')
+        } catch {
+          await $.ui.toast('Vibento: karar yazılamadı; yeniden dene ya da /vibento-klasorler komutunu kullan.')
+        }
+      }
+      const ertele = async () => {
+        try {
+          const anahtar = ertelemeAnahtari(oturum)
+          if (!anahtar) throw new Error('oturum')
+          await $.store.set(anahtar, ertelemeEkle(await $.store.get(anahtar), cwd))
+          $.ui.invalidate('ui.render')
+        } catch {
+          await $.ui.toast('Vibento: şerit kapatılamadı; pencere yine de bağlı değil, hiçbir şey gitmez.')
+        }
+      }
+
+      return (
+        <Box flexDirection="column" width="100%" minWidth={0} paddingLeft={1} paddingRight={1}>
+          <Text bold wrap="wrap">{genis ? genisSeritBasligi(cwd) : seritBasligi(cwd)}</Text>
+          <Text dimColor wrap="wrap">{genis ? GENIS_SERIT_ACIKLAMASI : SERIT_ACIKLAMASI}</Text>
+          <Box flexDirection="row" flexWrap="wrap" gap={1}>
+            {genis ? null : <Button key="bagla" variant="primary" label="Bağla" onPress={() => kararVer('bagli')} />}
+            <Button key="simdi" variant="secondary" label="Şimdi değil" onPress={() => ertele()} />
+            <Button key="sorma" variant="secondary" label="Bu klasörü sorma" onPress={() => kararVer('sorma')} />
+          </Box>
+        </Box>
+      )
+    } catch {
+      return next(e)
+    }
+  }).catch(async ($, e, next) => {
+    await hataYaz({ depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v) }, await $.session.id().catch(() => null), 'ui.render.AbovePrompt', next.error, next.called)
     return altinSonucu(() => next(e))
   })
 }

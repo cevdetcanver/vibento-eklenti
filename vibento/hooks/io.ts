@@ -50,6 +50,8 @@ export type Io = {
   durum?(metin: string): void
   /** Ortam değişkeni (ikili dosyanın yolu, arka plan işareti). */
   ortam?(ad: string): Promise<string | null | undefined>
+  /** Oturumun kök klasörü (`$.session.root()`; 0.1.33, eşitlemenin kapsamı §3.12-1): pencerenin karar klasörünün adayı. */
+  oturumKoku?(): Promise<string>
 }
 
 export type SurecParcasi = { stream: string; text: string }

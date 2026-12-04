@@ -118,9 +118,15 @@ async function dosyaGonder(io: Io, istek: Istek, token: string, kaynak: Kaynak &
   }
 }
 
-/** Bu oturumun alt ajan dosyalarını eşitler (yalnız büyüyenler, en yeni önce). Hiçbir hata fırlatmaz. */
-export async function altAjanEsitle(io: Io, istek: Istek, token: string, transkript: unknown, disSeansId: unknown, butceMs: number) {
+/**
+ * Bu oturumun alt ajan dosyalarını eşitler (yalnız büyüyenler, en yeni önce). Hiçbir hata fırlatmaz.
+ * `acik` (0.1.33, eşitlemenin kapsamı §3.3): pencerenin klasör kapısı; ofset sorgusundan ÖNCE sorulur. Verilmezse, `false` dönerse ya da
+ * atarsa hiçbir istek yapılmaz (sıkı yön: kapısız çağrı göndermez).
+ */
+export async function altAjanEsitle(io: Io, istek: Istek, token: string, transkript: unknown, disSeansId: unknown, butceMs: number,
+  acik?: () => Promise<boolean>) {
   try {
+    if (!acik || (await acik()) !== true) return
     if (typeof transkript !== 'string' || typeof disSeansId !== 'string') return
     if (!/^[A-Za-z0-9._-]+$/.test(disSeansId) || disSeansId.includes('..')) return
     const a = ayrac(transkript)

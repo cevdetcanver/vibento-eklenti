@@ -14,6 +14,7 @@ import {
 import { satirlariAyristir, gizliSuz, maliyetHesapla, VIBENTO_FIYAT } from './gunluk.mjs'
 import { HOOK_SURUM, pencereAdiAl } from './olay-mantik.mjs'
 import { kanitliSuzgec } from './kimlik-mantik.mjs'
+import { klasorKapisiYerel, type KlasorKapisi } from './klasor.ts'
 
 type Durum = Record<string, unknown> & { son_sira?: unknown; son_mesaj_id?: unknown; arac_adlari?: unknown; yerel_mesaj?: unknown; sayac?: unknown }
 type Mesaj = Record<string, unknown> & { _ofset: number; sira: number; metin?: string; _suzulen?: number }
@@ -30,16 +31,23 @@ const ayristir = (metin: string, sira: number, durum: Durum) =>
     mesajlar: Mesaj[]; durum: Durum; suzulen: number; hatali: number; suzulenTurler: Record<string, number>; pencereAdi?: string
   }
 
-export function senkKur(sunucu: string) {
+/**
+ * `kapi` (0.1.33, eşitlemenin kapsamı §3.3): eşitlemenin BAŞINDA, ofset sorgusundan da önce (o da dosya yolunu taşır) `cwd` klasör
+ * kapısından geçer; AÇIK değilse hiçbir istek yapılmaz (`hata: 'klasor bagli degil'`). Varsayılan: ağsız depo kapısı.
+ */
+export function senkKur(sunucu: string, kapi: KlasorKapisi = klasorKapisiYerel) {
   const suren = new Set<string>()
   const istek = (io: Io, token: string, yol: string, yontem: string, govde: unknown, ms: number) =>
     istekYap(io, sunucu, token, yol, yontem, govde, ms)
 
   return {
     senkYap: async (io: Io, token: string, dosya: unknown, disSeansId: unknown, cwd: unknown, butceMs: number) =>
-      senkYapIc(io, istek, suren, token, dosya, disSeansId, cwd, butceMs),
+      senkYapIc(io, istek, suren, token, dosya, disSeansId, cwd, butceMs, kapi),
   }
 }
+
+/** Klasör kapısı kapalıyken eşitlemenin özet hatası (Stop'ta alt ajan eşitlemesi de buna bakar). */
+export const KLASOR_KAPALI_HATASI = 'klasor bagli degil'
 
 export type Istek = (io: Io, token: string, yol: string, yontem: string, govde: unknown, ms: number) =>
   Promise<{ ok: boolean; kod: number; govde: Record<string, unknown> | null }>
@@ -120,10 +128,20 @@ export async function pencereOku(io: Io, dosya: string, bas: number, boy: number
 
 /** Bir dosyayı bütçe içinde eşitler. Aynı dosya için ikinci çağrı (önceki sürerken) hiçbir şey yapmaz. */
 async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string, dosya: unknown, disSeansId: unknown, cwd: unknown,
-  butceMs: number): Promise<SenkOzeti> {
+  butceMs: number, kapi: KlasorKapisi): Promise<SenkOzeti> {
   {
     {
       const ozet: SenkOzeti = { mesaj: 0, parca: 0, ofset: 0, hata: null, kod: 0 }
+      // Klasör kapısı her şeyden önce (eşitlemenin kapsamı §3.3): KAPALI ya da okunamayan klasörde ofset sorgusu bile yapılmaz.
+      let klasorKarari: string
+      try {
+        const kapiSonucu = await kapi(io, cwd, disSeansId)
+        if (kapiSonucu.durum !== 'acik') { ozet.hata = KLASOR_KAPALI_HATASI; return ozet }
+        klasorKarari = kapiSonucu.kaynak
+      } catch {
+        ozet.hata = KLASOR_KAPALI_HATASI
+        return ozet
+      }
       if (typeof dosya !== 'string' || dosya.length === 0) { ozet.hata = 'transkript yolu yok'; return ozet }
       if (suren.has(dosya)) { ozet.hata = 'zaten suruyor'; return ozet }
       suren.add(dosya)
@@ -154,7 +172,7 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
             const y = await istek(io, token, '/api/senk', 'POST', {
               dosya, dis_seans_id: disSeansId, cwd, baslangic_ofset: imlec, bitis_ofset: pnc.uzun,
               ayristirici_durumu: { son_sira: durum.son_sira, son_mesaj_id: durum.son_mesaj_id, arac_adlari: durum.arac_adlari },
-              suzulen: 0, hatali: 1, hook_surum: HOOK_SURUM, yerel_boyut: boy, mesajlar: [],
+              suzulen: 0, hatali: 1, hook_surum: HOOK_SURUM, yerel_boyut: boy, mesajlar: [], klasor_karari: klasorKarari,
             }, await kalan())
             if (!y.ok) { ozet.kod = y.kod; ozet.hata = `uzun satir gecilemedi (HTTP ${y.kod})`; break }
             imlec = pnc.uzun
@@ -185,7 +203,7 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
             const govde: Record<string, unknown> = {
               dosya, dis_seans_id: disSeansId, cwd, baslangic_ofset: parca.bas, bitis_ofset: parca.son, ayristirici_durumu: gonderilecek,
               suzulen: parca.suzulen, hatali: parca.sonMu ? cozum.hatali : 0, hook_surum: HOOK_SURUM, yerel_boyut: boy,
-              mesajlar: parca.mesajlar.map(senkGovdesiTemizle),
+              mesajlar: parca.mesajlar.map(senkGovdesiTemizle), klasor_karari: klasorKarari,
             }
             if (gidecekAd !== null) govde.pencere_adi = gidecekAd
             const y = await istek(io, token, '/api/senk', 'POST', govde, await kalan())

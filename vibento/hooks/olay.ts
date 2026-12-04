@@ -10,6 +10,7 @@ import {
   KUYRUK_ANAHTARI, KUYRUK_BOSALTMA, govdeKur, kuyrugaEkle, yanitGovdesi, teslimAnahtari, teslimEkle, teslimKimlikleri,
 } from './olay-mantik.mjs'
 import { hataAnahtari, hataGonderilecek, hataKalan } from './hata-mantik.mjs'
+import { kararKlasoru, klasorKarariVer, type KlasorKapisi } from './klasor.ts'
 
 export type Gonderim = { kod: number; govde: Record<string, unknown> | null }
 
@@ -34,7 +35,16 @@ export async function sureli<T>(io: Io, ms: number, is: Promise<T>): Promise<T |
   }
 }
 
-export function olayKur(sunucu: string) {
+/** Kuyruk kaydının yerel alanı: penceresinin karar klasörü (sunucuya gitmez). */
+export const KARAR_KLASORU_ALANI = 'karar_klasoru'
+
+/**
+ * `kapi` (0.1.33, eşitlemenin kapsamı §3.3, §3.12-1): kuyruğa giren kayıt, penceresinin KARAR klasörünü (açıldığı klasör) yerel bir
+ * alanda taşır (`karar_klasoru`; sunucuya gitmez). Boşaltılırken her kayıt O klasörle yeniden sınanır; AÇIK değilse (bağlı değil, `sorma`,
+ * okunamadı, karar klasörü olmayan eski biçimli kayıt) gönderilmez ve kuyruktan ATILIR. Varsayılan: verilen klasör için ağsız depo kararı.
+ * KAPALI pencere kuyruğa hiç yazmaz: kancalar `ilet`'i yalnız AÇIK pencerede çağırır (register.ts).
+ */
+export function olayKur(sunucu: string, kapi: KlasorKapisi = klasorKarariVer) {
   async function istek(io: Io, token: string, govde: Record<string, unknown>, ms: number): Promise<Gonderim> {
     try {
       const y = await sureli(io, ms, io.istek(`${sunucu}/api/hook`, {
@@ -57,7 +67,19 @@ export function olayKur(sunucu: string) {
       let kuyruk = (await io.depoOku(anahtar(baglantiId))) as Record<string, unknown>[] | undefined
       if (!Array.isArray(kuyruk) || kuyruk.length === 0) return 'devam'
       for (let i = 0; i < KUYRUK_BOSALTMA && kuyruk.length > 0; i += 1) {
-        const r = await istek(io, token, kuyruk[0] as Record<string, unknown>, 3_000)
+        const kayit = kuyruk[0] as Record<string, unknown>
+        // Klasör kapısı kayıt başına, ağdan ÖNCE: kapı atarsa da KAPALI sayılır (hiçbir hata kolu göndermez).
+        let durum: Awaited<ReturnType<KlasorKapisi>> | null = null
+        const kararKlasoru = kayit && typeof kayit === 'object' ? kayit[KARAR_KLASORU_ALANI] : undefined
+        try { durum = typeof kararKlasoru === 'string' ? await kapi(io, kararKlasoru, kayit?.dis_seans_id) : null } catch { durum = null }
+        if (!durum || durum.durum !== 'acik') {
+          kuyruk = kuyruk.slice(1)
+          await io.depoYaz(anahtar(baglantiId), kuyruk)
+          continue
+        }
+        // Yerel alan sunucuya gitmez.
+        const { [KARAR_KLASORU_ALANI]: _yerel, ...gidecek } = kayit
+        const r = await istek(io, token, { ...gidecek, klasor_karari: durum.kaynak }, 3_000)
         if (r.kod === 401 || r.kod === 403) return 'reddedildi'
         if (r.kod < 200 || r.kod >= 300) break
         kuyruk = kuyruk.slice(1)
@@ -108,7 +130,10 @@ export function olayKur(sunucu: string) {
         return r
       }
       try {
-        await io.depoYaz(anahtar(k.baglanti_id), kuyrugaEkle(await io.depoOku(anahtar(k.baglanti_id)), govde))
+        // Kayıt penceresinin karar klasörünü taşır (§3.12-1): saklı değer, yoksa olayın klasörü. Boşaltmada bu klasörle sınanır.
+        const kararKlasoruDegeri = await kararKlasoru(io, olay.cwd, olay.session_id)
+        const kuyruga = kararKlasoruDegeri ? { ...govde, [KARAR_KLASORU_ALANI]: kararKlasoruDegeri } : govde
+        await io.depoYaz(anahtar(k.baglanti_id), kuyrugaEkle(await io.depoOku(anahtar(k.baglanti_id)), kuyruga))
       } catch {
         // depo dolu: olay kaybolur, tur bozulmaz
       }
