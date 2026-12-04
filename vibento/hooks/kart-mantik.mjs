@@ -528,6 +528,12 @@ const belirtecBul = (s, i) => {
   return null;
 };
 
+/** `[bas, son)` aralığı TAM olarak bir belirteçse onun kaydı: uzunluk eşit, harfi harfine aynı (Ek 3 E3.1). */
+const tamBelirtec = (s, bas, son) => {
+  for (const e of KAYNAK_ETIKETLERI) if (son - bas === e.belirtec.length && s.startsWith(e.belirtec, bas)) return e;
+  return null;
+};
+
 const boslukMu = (c) => c.trim() === '';
 // Yalnız tek karakter sınıfı, niceleyici yok: doğrusallık bozulmaz (Ek 2 E2.2).
 const BICIM_KARAKTERI = /\p{Cf}/u;
@@ -599,6 +605,8 @@ function satirIciCoz(s) {
     return { metin: s.slice(i + 1, j), adres: s.slice(j + 2, k), son: k + 1 };
   };
 
+  // Satırda çoklu ters tırnak (yan yana iki ya da daha çok) var mı: varsa Ek 3 E3.1 bu satırda hiç uygulanmaz.
+  const ciftTirnakVar = s.includes('``');
   let i = 0;
   while (i < n) {
     const c = s[i];
@@ -607,7 +615,12 @@ function satirIciCoz(s) {
       const j = tirnak[i + 1];
       if (j > i + 1) {
         bosalt();
-        parcalar.push({ tur: 'kod', metin: s.slice(i + 1, j) });
+        // Ek 3 E3.1: çiftin içi HARFİ HARFİNE tek bir belirteçse rozet çizilir (yanıtların çoğu belirteci böyle yazıyor; 4 Ara sayımı).
+        // İki durumda dal kapalıdır ve çift 0.1.31'deki gibi kod kalır: satırın herhangi bir yerinde yan yana iki ters tırnak varsa
+        // (çoklu ters tırnak çitinde tekli eşleme kayar, kuşkuda rozet yok) ya da açan tırnağın hemen solunda ters bölü varsa.
+        const e = ciftTirnakVar || (i > 0 && s[i - 1] === '\\') ? null : tamBelirtec(s, i + 1, j);
+        if (e) parcalar.push({ tur: 'rozet', ad: e.ad, renk: e.renk });
+        else parcalar.push({ tur: 'kod', metin: s.slice(i + 1, j) });
         i = j + 1;
         continue;
       }
