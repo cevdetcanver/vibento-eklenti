@@ -10,8 +10,11 @@
 const SURUM_BICIMI = /^\d{1,3}\.\d{1,3}\.\d{1,3}$/;
 /** Kurulu eklenti kaydının anahtarı `<eklenti>@<raf>`; raf adı değişse de eklenti adı sabittir. */
 const EKLENTI_ONEKI = 'vibento@';
-/** Kurulu sürüm kaydı, ev klasörüne göre (Claude Code'un eklenti kaydı; yalnız OKUNUR). */
-export const KURULU_KAYDI = '.claude/plugins/installed_plugins.json';
+/**
+ * Kurulu sürüm kaydı, AYAR klasörüne göre (Claude Code'un eklenti kaydı; yalnız OKUNUR). 0.1.34 (çok hesap §3.6): her hesap klasörü
+ * eklentiyi ayrı kurar; "kurulu" sürüm pencerenin kendi ayar klasöründen okunur (bilinmiyorsa varsayılan `<ev>/.claude`).
+ */
+export const KURULU_KAYDI_ALT_YOLU = 'plugins/installed_plugins.json';
 
 /** @param {unknown} s @returns {s is string} */
 export const surumGecerli = (s) => typeof s === 'string' && SURUM_BICIMI.test(s);

@@ -21,7 +21,9 @@ export const CIKTI_KUYRUK = 65_536;
 export const YOKLAYAN_DOSYASI = '.vibento/calistirici.json';
 /** Bu dosya varsa bu bilgisayar arka plan turu koşmaz (bilgisayar başına kapatma; hesap ayarından bağımsız). */
 export const KAPALI_DOSYASI = '.vibento/arka-plan-kapali';
-export const OTURUM_KLASORU = '.claude/sessions';
+/** 0.1.34 (çok hesap §4): oturum kayıtları ve transkriptler ayar klasörü başına: `<ayar>/sessions`, `<ayar>/projects`. */
+export const OTURUM_ALT_KLASORU = 'sessions';
+export const PROJE_ALT_KLASORU = 'projects';
 export const MODELLER = ['opus', 'sonnet'];
 /**
  * Arkadan koşan tur bu araç ve komutlarla kullanıcıyı başka pencereye taşıyamaz (dosyayı öne açma). Güvenlik sınırı değil,
@@ -112,22 +114,32 @@ export function surumKiyas(a, b) {
  * sürümü bizden düşükse (ya da yoksa: 0.1.16 ve öncesi sürüm yazmaz) kilit DEVRALINIR (0.1.17, 5 Kas: eklenti güncellemesi açık
  * pencereye ulaşmaz, eski çalıştırıcı yeni iş türlerini sormaz; hafif iş 15 dk kuyrukta kaldı). Bizden yeni sürüme boyun eğilir.
  * `surum` verilmezse eski davranış (yalnız tazelik).
+ * 0.1.34 (çok hesap §3.5): kayıt `{ oturum, at, surum, ayar }`; sürümler eşitken kaydın `ayar`'ı `'ozel'` ve biz `'varsayilan'` isek
+ * kilit devralınır (varsayılan profildeki pencere öncelikli). Kayıtta `ayar` yoksa `'varsayilan'` sayılır; `ayar` verilmezse eski davranış.
+ * @param {unknown} kayit
+ * @param {unknown} oturum
+ * @param {number} simdiMs
  * @param {string|null} [surum] çağıranın eklenti sürümü (TS çağrısı için JSDoc şart: varsayılan `null` tek başına tipi `null` yapar)
+ * @param {'varsayilan'|'ozel'|null} [ayar] çağıranın profili
  */
-export function yoklayanKarari(kayit, oturum, simdiMs, surum = null) {
-  const k = kayit && typeof kayit === 'object' ? kayit : null;
+export function yoklayanKarari(kayit, oturum, simdiMs, surum = null, ayar = null) {
+  const k = kayit && typeof kayit === 'object' ? /** @type {{ oturum?: unknown, at?: unknown, surum?: unknown, ayar?: unknown }} */ (kayit) : null;
   const sahip = typeof k?.oturum === 'string' ? k.oturum : null;
   const at = Date.parse(typeof k?.at === 'string' ? k.at : '');
   const taze = Number.isFinite(at) && simdiMs - at < TEK_YOKLAYAN_MS && at - simdiMs < TEK_YOKLAYAN_MS;
   if (sahip && sahip !== oturum && taze) {
     const sahipSurum = typeof k?.surum === 'string' ? k.surum : '0.0.0';
     if (typeof surum === 'string' && surum && surumKiyas(sahipSurum, surum) < 0) return { yokla: true, yaz: true };
+    const sahipAyar = k?.ayar === 'ozel' ? 'ozel' : 'varsayilan';
+    if (ayar === 'varsayilan' && sahipAyar === 'ozel' && typeof surum === 'string' && surum && surumKiyas(sahipSurum, surum) === 0) {
+      return { yokla: true, yaz: true };
+    }
     return { yokla: false, yaz: false };
   }
   return { yokla: true, yaz: true };
 }
 
-/** `~/.claude/sessions/*.json` içeriklerinden açık oturumlar; bozuk ya da eksik dosya atlanır. */
+/** `<ayar>/sessions/*.json` içeriklerinden açık oturumlar; bozuk ya da eksik dosya atlanır. */
 export function acikOturumlar(icerikler) {
   const sonuc = [];
   for (const icerik of icerikler ?? []) {
@@ -210,13 +222,20 @@ export function kimlikKaydiBudama(kayit, simdi) {
   return out;
 }
 
-/** Transkript adayları: `~/.claude/projects/<klasör>/<kimlik>.jsonl` ve `<kimlik>/`. Kimlik UUID değilse ya da klasör adı yol taşıyorsa boş (yol birleştirme güvenliği). */
-export function transkriptAdaylari(ev, projeKlasorleri, kimlik) {
-  if (typeof ev !== 'string' || !ev || typeof kimlik !== 'string' || !UUID.test(kimlik)) return [];
+/**
+ * Transkript adayları: `<ayar>/projects/<klasör>/<kimlik>.jsonl` ve `<kimlik>/` (0.1.34: ev yerine ayar klasörünün yolu; çok hesap §4).
+ * Kimlik UUID değilse ya da klasör adı yol taşıyorsa boş (yol birleştirme güvenliği).
+ * @param {unknown} ayarYolu
+ * @param {unknown} projeKlasorleri
+ * @param {unknown} kimlik
+ * @returns {{ dosya: string, klasor: string }[]}
+ */
+export function transkriptAdaylari(ayarYolu, projeKlasorleri, kimlik) {
+  if (typeof ayarYolu !== 'string' || !ayarYolu || typeof kimlik !== 'string' || !UUID.test(kimlik)) return [];
   const out = [];
   for (const k of Array.isArray(projeKlasorleri) ? projeKlasorleri : []) {
     if (typeof k !== 'string' || !k || k === '.' || k === '..' || /[\\/]/.test(k)) continue;
-    out.push({ dosya: `${ev}/.claude/projects/${k}/${kimlik}.jsonl`, klasor: `${ev}/.claude/projects/${k}/${kimlik}` });
+    out.push({ dosya: `${ayarYolu}/${PROJE_ALT_KLASORU}/${k}/${kimlik}.jsonl`, klasor: `${ayarYolu}/${PROJE_ALT_KLASORU}/${k}/${kimlik}` });
   }
   return out;
 }
@@ -238,9 +257,18 @@ export function butceMetni(d) {
   return String(Math.round(n * 10_000) / 10_000);
 }
 
-/** Ortama eklenenler: listede görünmesi için giriş değeri, özyineleme olmasın diye arka plan işareti. */
-export function ortamEkleri() {
-  return { CLAUDE_CODE_ENTRYPOINT: 'claude-vscode', VIBENTO_ARKA_PLAN: '1' };
+/**
+ * Ortama eklenenler: listede görünmesi için giriş değeri, özyineleme olmasın diye arka plan işareti. 0.1.34 (çok hesap §4): hedef
+ * BAŞKA bir (özel) ayar klasörüyse `CLAUDE_CONFIG_DIR` o klasörün yolu. Başka hiçbir durumda bu anahtar çıktıda YOKTUR (boş dizge de
+ * yazılmaz): kendi klasöründe süreç ortamı devralır, varsayılan klasöre ait iş özel çalıştırıcıda hiç koşmaz.
+ * @param {{ tur?: unknown, yol?: unknown } | null} [hedef]
+ * @returns {Record<string, string>}
+ */
+export function ortamEkleri(hedef = null) {
+  /** @type {Record<string, string>} */
+  const ek = { CLAUDE_CODE_ENTRYPOINT: 'claude-vscode', VIBENTO_ARKA_PLAN: '1' };
+  if (hedef?.tur === 'baska' && typeof hedef.yol === 'string' && hedef.yol.length > 0) ek.CLAUDE_CONFIG_DIR = hedef.yol;
+  return ek;
 }
 
 /** Çıktı kuyruğu: son CIKTI_KUYRUK karakter tutulur (sonuç satırı sondadır). */

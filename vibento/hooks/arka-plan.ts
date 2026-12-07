@@ -6,15 +6,24 @@
 // dokunulmaz (makinedeki açık oturum kaydı + canlı süreç; emin olunamıyorsa dokunulmaz). Süre tavanı ayrı bir zamanlayıcıyla uygulanır
 // ve süreci öldürür (çıktı turun sonunda geldiği için parça beklenmez). Çocuk süreç modül kapanınca ölür; iş kirası biter, sunucu bir
 // kez daha verir.
+//
+// 0.1.34 (çok hesaplı bilgisayar; sözleşme docs/sozlesme-cok-hesap.md §3): aynı bilgisayarda her Claude hesabı ayrı bir ayar klasörüdür.
+// "Pencere açık mı" BÜTÜN ayar klasörlerine bakar; arka plan sürecinin hesabı HEDEFE göre seçilir (işi alan pencereninki değil);
+// varsayılan klasöre ait iş özel profildeki çalıştırıcıda koşmaz (`atlandi: baska_hesap`). Kurallar ayar-mantik.mjs'te.
+// Öbür ayar klasörlerinden yalnız oturum kaydı (kimlik, süreç numarası), proje klasörü adı ve dosya zamanı okunur; konuşma içeriği,
+// hesap dosyası ve giriş bilgisi hiçbir kolda açılmaz.
 // =====================================================================
 
 import type { Io, Surec } from './io.ts'
 import type { Istek, SenkOzeti } from './senk.ts'
 import {
-  ES_ZAMANLI_TAVAN, IKILI_KLASORLERI, KAPALI_BEKLEME_MS, KAPALI_DOSYASI, KIRA_YENILEME_MS, OTURUM_KLASORU, TUR_SURE_TAVANI_MS, YOKLAMA_MS, YOKLAYAN_DOSYASI,
-  KIMLIK_KAYDI, acikOturumlar, anaOturumlar, argumanlar, bitisGovdesi, bitisKarari, ciktiEkle, ikiliAdaylari, isGecerli, istemSec, kimlikKaydiBudama, ortamEkleri, pidCanli, pidKomutu,
-  silinecekMi, silmeKomutu, sonucAyristir, transkriptAdaylari, yerelIkililer, yoklayanKarari,
+  ES_ZAMANLI_TAVAN, IKILI_KLASORLERI, KAPALI_BEKLEME_MS, KAPALI_DOSYASI, KIRA_YENILEME_MS, OTURUM_ALT_KLASORU, PROJE_ALT_KLASORU, TUR_SURE_TAVANI_MS, YOKLAMA_MS,
+  YOKLAYAN_DOSYASI, KIMLIK_KAYDI, acikOturumlar, anaOturumlar, argumanlar, bitisGovdesi, bitisKarari, ciktiEkle, ikiliAdaylari, isGecerli, istemSec, kimlikKaydiBudama,
+  ortamEkleri, pidCanli, pidKomutu, silinecekMi, silmeKomutu, sonucAyristir, transkriptAdaylari, yerelIkililer, yoklayanKarari,
 } from './arka-plan-mantik.mjs'
+import {
+  AYAR_BILINMIYOR_NEDENI, AYAR_KAYDI_DOSYASI, ayarKaydiCoz, ayarKlasorleri, hedefSec, kendiAyar, projeKlasoruBul,
+} from './ayar-mantik.mjs'
 import { BAGLANTI_ANAHTARI, SURUM } from './esleme-mantik.mjs'
 import { klasorKarariVer, type KlasorKapisi } from './klasor.ts'
 import { ARKA_PLAN_KAPALI_NEDENI } from './klasor-mantik.mjs'
@@ -24,18 +33,118 @@ type Zamanlayici = { cancel(): void }
 /** senk.ts `senkYap`: eşitlemeyi kendisi koşturur ve son ofseti döner (silme kanıtı). */
 export type SenkYap = (io: Io, token: string, dosya: unknown, disSeansId: unknown, cwd: unknown, butceMs: number) => Promise<SenkOzeti>
 
-/** Hafif kimliğin yerelde var olan transkriptleri (`~/.claude/projects/<klasör>/<kimlik>.jsonl`); klasör adları diskten, kimlik UUID (transkriptAdaylari). */
-export async function yerelTranskriptler(io: Io, kimlik: string): Promise<{ windows: boolean; var: { dosya: string; klasor: string }[] }> {
-  const ev = await io.evKlasoru()
-  if (!ev) return { windows: false, var: [] }
-  const windows = (await io.sistemKlasoru()) !== null
-  let klasorler: { name: string; kind: string }[] = []
-  try { klasorler = await io.dizin(`${ev}/.claude/projects`) } catch { return { windows, var: [] } }
-  const out: { dosya: string; klasor: string }[] = []
-  for (const aday of transkriptAdaylari(ev, klasorler.filter((k) => k.kind !== 'file').map((k) => k.name), kimlik)) {
-    if ((await io.dosyaBoyu(aday.dosya)) !== null) out.push(aday)
+type KendiAyar = NonNullable<ReturnType<typeof kendiAyar>>
+type AyarKlasoru = ReturnType<typeof ayarKlasorleri>[number]
+/** Bilgisayarın ayar klasörleri (§3.2); `kendi` null ise kendi klasörü bilinmiyor (açık say / koşma). */
+type AyarBilgisi = { kendi: KendiAyar | null; klasorler: AyarKlasoru[] }
+type YerelTranskript = { dosya: string; klasor: string; ayar: string }
+/** Bir işin oturum kayıtları okuması (§4.2-6); `canli`: süreç numarası başına sorgu sonucu. */
+type OturumOkumasi = { belirsiz: boolean; kayitlar: { sessionId: string; pid: number }[]; canli: Map<number, boolean>; windows: boolean | null }
+type DizinGirdisi = { name: string; kind: string; mtimeMs?: number }
+
+/**
+ * Kendi ayar klasörü (`kendiAyar`): ortamdaki `CLAUDE_CONFIG_DIR` (boşsa `<ev>/.claude`). Ortam okuyucusu kurulmamış `io`'da değişken
+ * yok sayılır (varsayılan; motorda arka plan yalnız `ortam` taşıyan iki kurulumla koşar). Okuma atarsa, değer geçersizse ya da ev
+ * klasörü yoksa null (bilinmiyor). Hiç atmaz.
+ */
+async function kendiAyarOku(io: Io): Promise<KendiAyar | null> {
+  try {
+    const ev = await io.evKlasoru()
+    return kendiAyar(ev, io.ortam ? await io.ortam('CLAUDE_CONFIG_DIR') : undefined)
+  } catch {
+    return null
   }
-  return { windows, var: out }
+}
+
+/**
+ * §3.2 ayar klasörleri: ① kendi ② varsayılan ③ ortak kayıt (`~/.vibento/ayar-klasorleri.json`; okunamaz ya da bozuksa atlanır)
+ * ④ ev klasörü taraması (yalnız ad listesi; okunamazsa atlanır). Kendi klasörü bilinmiyorsa boş liste. Hiç atmaz.
+ */
+async function ayarKlasorleriBul(io: Io): Promise<AyarBilgisi> {
+  try {
+    const ev = await io.evKlasoru()
+    const kendi = await kendiAyarOku(io)
+    if (!ev || !kendi) return { kendi: null, klasorler: [] }
+    let kayit: { yol: string; at: number }[] = []
+    try { kayit = ayarKaydiCoz(await io.dosyaOku(`${ev}/${AYAR_KAYDI_DOSYASI}`), await io.simdi()) } catch { kayit = [] }
+    let evGirdileri: DizinGirdisi[] = []
+    try { evGirdileri = await io.dizin(ev) } catch { evGirdileri = [] }
+    return { kendi, klasorler: ayarKlasorleri({ ev, kendi, kayit, evGirdileri }) }
+  } catch {
+    return { kendi: null, klasorler: [] }
+  }
+}
+
+/** Verilen ayar klasörlerinde kimliğin var olan transkriptleri; her aday hangi ayar klasöründen geldiğini taşır (`ayar`: klasörün yolu). */
+async function transkriptleriBul(io: Io, klasorler: AyarKlasoru[], kimlik: string): Promise<YerelTranskript[]> {
+  const out: YerelTranskript[] = []
+  for (const k of klasorler) {
+    let projeler: DizinGirdisi[] = []
+    try { projeler = await io.dizin(`${k.yol}/${PROJE_ALT_KLASORU}`) } catch { continue }
+    for (const aday of transkriptAdaylari(k.yol, projeler.filter((p) => p.kind !== 'file').map((p) => p.name), kimlik)) {
+      if ((await io.dosyaBoyu(aday.dosya)) !== null) out.push({ ...aday, ayar: k.yol })
+    }
+  }
+  return out
+}
+
+/**
+ * Hafif kimliğin yerelde var olan transkriptleri, BÜTÜN ayar klasörlerinde (`<ayar>/projects/<klasör>/<kimlik>.jsonl`; çok hesap §3.6);
+ * klasör adları diskten, kimlik UUID (transkriptAdaylari). Kendi ayar klasörü bilinmiyorsa boş (silme yapılmaz).
+ */
+export async function yerelTranskriptler(io: Io, kimlik: string): Promise<{ windows: boolean; var: YerelTranskript[] }> {
+  const { klasorler } = await ayarKlasorleriBul(io)
+  if (klasorler.length === 0) return { windows: false, var: [] }
+  const windows = (await io.sistemKlasoru()) !== null
+  return { windows, var: await transkriptleriBul(io, klasorler, kimlik) }
+}
+
+const sonlu = (m: unknown): number => (typeof m === 'number' && Number.isFinite(m) ? m : 0)
+
+/**
+ * §3.4 hedef adayları, §3.2 sırasıyla: her ayar klasöründe aranan kimliklerin transkript zamanı (`<yol>/projects/<k>/<kimlik>.jsonl`;
+ * önce dosya boyu sorulur, varsa klasörün LİSTESİNDEN zamanı) ve işin klasörüne denk proje klasörünün son etkinliği (o klasördeki
+ * `.jsonl` dosyalarının en büyük zamanı; dosya yoksa klasörün zamanı). Yalnız ad, tür ve zaman okunur; içerik açılmaz.
+ */
+async function hedefAdaylari(io: Io, klasorler: AyarKlasoru[], is: Is) {
+  const kimlikler = is.tur === 'devam' ? [is.dis_seans_id] : is.tur === 'hafif' ? [is.dis_seans_id, ...anaOturumlar(is)] : []
+  const adaylar: { klasor: AyarKlasoru; transkriptler: Record<string, number>; projeSonMs: number | null }[] = []
+  for (const k of klasorler) {
+    const transkriptler: Record<string, number> = {}
+    let projeSonMs: number | null = null
+    let projeler: DizinGirdisi[] = []
+    try { projeler = await io.dizin(`${k.yol}/${PROJE_ALT_KLASORU}`) } catch { projeler = [] }
+    const listeler = new Map<string, DizinGirdisi[] | null>()
+    const listele = async (ad: string): Promise<DizinGirdisi[] | null> => {
+      if (!listeler.has(ad)) {
+        try { listeler.set(ad, await io.dizin(`${k.yol}/${PROJE_ALT_KLASORU}/${ad}`)) } catch { listeler.set(ad, null) }
+      }
+      return listeler.get(ad) ?? null
+    }
+    const adlar = projeler.filter((p) => p.kind !== 'file').map((p) => p.name)
+    for (const kimlik of kimlikler) {
+      for (const ad of adlar) {
+        const aday = transkriptAdaylari(k.yol, [ad], kimlik)[0]
+        if (!aday || (await io.dosyaBoyu(aday.dosya)) === null) continue
+        const girdi = (await listele(ad))?.find((g) => g.kind === 'file' && g.name.toLowerCase() === `${kimlik}.jsonl`.toLowerCase())
+        const ms = sonlu(girdi?.mtimeMs)
+        if (!(kimlik in transkriptler) || ms > (transkriptler[kimlik] ?? 0)) transkriptler[kimlik] = ms
+      }
+    }
+    const projeAdi = projeKlasoruBul(projeler, is.klasor)
+    if (projeAdi) {
+      const icerik = await listele(projeAdi)
+      let enYeni: number | null = null
+      for (const g of icerik ?? []) {
+        if (g.kind !== 'file' || !g.name.endsWith('.jsonl')) continue
+        const ms = sonlu(g.mtimeMs)
+        if (enYeni === null || ms > enYeni) enYeni = ms
+      }
+      projeSonMs = enYeni ?? sonlu(projeler.find((p) => p.name === projeAdi)?.mtimeMs)
+    }
+    adaylar.push({ klasor: k, transkriptler, projeSonMs })
+  }
+  return adaylar
 }
 
 /**
@@ -94,24 +203,67 @@ export function arkaPlanKur(istek: Istek, senkYap?: SenkYap, kapi: KlasorKapisi 
   const kisaBitir = (io: Io, token: string, id: string, durum: string, hata: string | null) =>
     bitir(io, token, { id, durum, hata, toplam_usd: null, kullanim: null, model: null, sure_ms: null })
 
-  /** Konuşma bu makinede açık mı: oturum kaydı + canlı süreç. Emin olunamıyorsa açık sayılır (dokunulmaz). */
-  async function acikMi(io: Io, disSeansId: string): Promise<boolean> {
-    const ev = await io.evKlasoru()
-    if (!ev) return true
-    const klasor = `${ev}/${OTURUM_KLASORU}`
-    let dosyalar: { name: string }[] = []
-    try { dosyalar = await io.dizin(klasor) } catch { return true }
-    const icerikler: string[] = []
-    for (const d of dosyalar) {
-      if (!d.name.endsWith('.json')) continue
-      try { icerikler.push(await io.dosyaOku(`${klasor}/${d.name}`)) } catch { /* okunamayan kayıt */ }
-    }
-    const aday = acikOturumlar(icerikler).find((o) => String(o.sessionId).toLowerCase() === disSeansId.toLowerCase())
-    if (!aday) return false
-    const windows = (await io.sistemKlasoru()) !== null
+  /**
+   * BÜTÜN ayar klasörlerinin oturum kayıtları, bir kez okunur (çok hesap §3.3, §4.2-6: bir iş içinde hedef ve ana oturumlar aynı okumayı
+   * kullanır). `belirsiz`: emin olunamıyor → her soru AÇIK. Kendi klasörü bilinmiyorsa ya da bulunan klasörler arasında yoksa (§4.2-5),
+   * kendi `sessions` listesi okunamazsa belirsiz; başka klasör listelenemiyorsa ya da `sessions` girdisi yoksa atlanır, `sessions` var
+   * ama listelenemiyorsa belirsiz. Kayıt içeriğinden yalnız oturum kimliği ve süreç numarası alınır. Hiç atmaz.
+   */
+  async function oturumlariOku(io: Io, bilgi: AyarBilgisi): Promise<OturumOkumasi> {
+    const belirsiz = (): OturumOkumasi => ({ belirsiz: true, kayitlar: [], canli: new Map(), windows: null })
     try {
-      const r = await io.komut(pidKomutu(windows, aday.pid), 5_000)
-      return pidCanli(windows, aday.pid, r.stdout)
+      if (!bilgi.kendi || !bilgi.klasorler.some((k) => k.kendi)) return belirsiz()
+      const kayitlar: { sessionId: string; pid: number }[] = []
+      for (const k of bilgi.klasorler) {
+        const klasor = `${k.yol}/${OTURUM_ALT_KLASORU}`
+        let dosyalar: { name: string }[] = []
+        if (k.kendi) {
+          try { dosyalar = await io.dizin(klasor) } catch { return belirsiz() }
+        } else {
+          let ust: { name: string }[] = []
+          try { ust = await io.dizin(k.yol) } catch { continue }
+          if (!ust.some((g) => g.name === OTURUM_ALT_KLASORU)) continue
+          try { dosyalar = await io.dizin(klasor) } catch { return belirsiz() }
+        }
+        const icerikler: string[] = []
+        for (const d of dosyalar) {
+          if (!d.name.endsWith('.json')) continue
+          try { icerikler.push(await io.dosyaOku(`${klasor}/${d.name}`)) } catch { /* okunamayan kayıt */ }
+        }
+        kayitlar.push(...acikOturumlar(icerikler))
+      }
+      return { belirsiz: false, kayitlar, canli: new Map(), windows: null }
+    } catch {
+      return belirsiz()
+    }
+  }
+
+  /**
+   * Konuşma bu makinede açık mı: BÜTÜN ayar klasörlerinde oturum kaydı + canlı süreç. Emin olunamıyorsa açık sayılır (dokunulmaz).
+   * Aynı kimliğin birden çok kaydı varsa HERHANGİ biri canlıysa AÇIK (§4.2-5). Süreç sorgusu numara başına bir kez (okuma içinde
+   * saklanır); komut atarsa AÇIK. `okuma` verilmezse ayar klasörleri ve kayıtlar bu çağrıda okunur. Hiç atmaz.
+   */
+  async function acikMi(io: Io, disSeansId: string, okuma?: OturumOkumasi): Promise<boolean> {
+    try {
+      const o = okuma ?? await oturumlariOku(io, await ayarKlasorleriBul(io))
+      if (o.belirsiz) return true
+      const aranan = disSeansId.toLowerCase()
+      for (const kayit of o.kayitlar) {
+        if (String(kayit.sessionId).toLowerCase() !== aranan) continue
+        let canli = o.canli.get(kayit.pid)
+        if (canli === undefined) {
+          if (o.windows === null) o.windows = (await io.sistemKlasoru()) !== null
+          try {
+            const r = await io.komut(pidKomutu(o.windows, kayit.pid), 5_000)
+            canli = pidCanli(o.windows, kayit.pid, r.stdout)
+          } catch {
+            return true
+          }
+          o.canli.set(kayit.pid, canli)
+        }
+        if (canli) return true
+      }
+      return false
     } catch {
       return true
     }
@@ -156,10 +308,14 @@ export function arkaPlanKur(istek: Istek, senkYap?: SenkYap, kapi: KlasorKapisi 
       let klasorAcik = false
       try { klasorAcik = (await kapi(io, is.klasor, null)).durum === 'acik' } catch { klasorAcik = false }
       if (!klasorAcik) { await kisaBitir(io, token, is.id, 'atlandi', ARKA_PLAN_KAPALI_NEDENI); return }
-      if (await acikMi(io, is.dis_seans_id)) { await kisaBitir(io, token, is.id, 'atlandi', 'acik'); return }
+      // 0.1.34 (çok hesap §3.2-§3.3): bilgisayarın ayar klasörleri bir kez bulunur; açık mı kontrolü ve hedef seçimi aynı listeyi kullanır.
+      // §4.2-6: her klasörün oturum kayıtları da iş başına bir kez okunur (hedef ve ana oturumlar aynı okumayı kullanır).
+      const ayar = await ayarKlasorleriBul(io)
+      const oturumlar = await oturumlariOku(io, ayar)
+      if (await acikMi(io, is.dis_seans_id, oturumlar)) { await kisaBitir(io, token, is.id, 'atlandi', 'acik'); return }
       // A1c: hafif iş yeni kimlikle açılır; bölümün ana penceresi bu makinede açıksa aynı mesajı o işler → iki oturum koşmaz.
       for (const ana of anaOturumlar(is)) {
-        if (await acikMi(io, ana)) { await kisaBitir(io, token, is.id, 'atlandi', 'ana_acik'); return }
+        if (await acikMi(io, ana, oturumlar)) { await kisaBitir(io, token, is.id, 'atlandi', 'ana_acik'); return }
       }
       const ikili = await ikiliBul(io)
       if (!ikili || !io.surec) {
@@ -170,17 +326,32 @@ export function arkaPlanKur(istek: Istek, senkYap?: SenkYap, kapi: KlasorKapisi 
       try { await io.dizin(is.klasor) } catch { await kisaBitir(io, token, is.id, 'hata', 'klasor_yok'); return }
       // D1 (0052, tarama 4): hafif kimliğin sahipliği yerel kayıtla kanıtlanır. Yerelde dosyası olan YABANCI kimlik koşulmaz ve asla silinmez (ele geçirilmiş
       // sunucu insanın konuşmasını hedef gösteremez); kendi dosyamız varsa (kira bitmiş yeniden koşu) --resume ile sürer.
+      // 0.1.34: sahiplik BÜTÜN ayar klasörlerine bakar (çok hesap §3.6).
       let bizim = false
       let devamEt = false
       if (is.tur === 'hafif') {
         const kayit = await kimlikKaydiOku(io)
         bizim = Object.prototype.hasOwnProperty.call(kayit, is.dis_seans_id)
-        const yerel = await yerelTranskriptler(io, is.dis_seans_id)
-        if (yerel.var.length > 0 && !bizim) { await kisaBitir(io, token, is.id, 'hata', 'kimlik_dolu'); return }
-        devamEt = yerel.var.length > 0
-        if (!bizim) { await kimlikKaydet(io, is.dis_seans_id); bizim = true }
+        const yerel = await transkriptleriBul(io, ayar.klasorler, is.dis_seans_id)
+        if (yerel.length > 0 && !bizim) { await kisaBitir(io, token, is.id, 'hata', 'kimlik_dolu'); return }
+        devamEt = yerel.length > 0
       }
-      const akis: Surec = io.surec(argumanlar(is, ikili, istemSec(is), { devamEt }), is.klasor, ortamEkleri())
+      // 0.1.34 (çok hesap §3.4, §4.2-1): hedef ayar klasörü; adaylar yalnız hedef olabilen klasörler (kendi, varsayılan, ortak kayıt;
+      // ev taramasıyla bulunan yedek olabilir). Hiçbir hata kolu süreci başlatmaz: kendi klasörü bilinmiyorsa ya da toplama atarsa
+      // `atlandi: ayar_bilinmiyor`; varsayılan klasöre ait iş özel çalıştırıcıda `atlandi: baska_hesap`; transkripti hiçbir klasörde
+      // olmayan devam işi `hata: transkript_yok`.
+      let hedef: ReturnType<typeof hedefSec>
+      try {
+        hedef = ayar.kendi
+          ? hedefSec({ is, devamEt, adaylar: await hedefAdaylari(io, ayar.klasorler.filter((k) => k.kendi || k.hedef), is) })
+          : { tur: 'kosma', durum: 'atlandi', neden: AYAR_BILINMIYOR_NEDENI }
+      } catch {
+        hedef = { tur: 'kosma', durum: 'atlandi', neden: AYAR_BILINMIYOR_NEDENI }
+      }
+      if (hedef.tur === 'kosma') { await kisaBitir(io, token, is.id, hedef.durum, hedef.neden); return }
+      // Sahiplik kaydı yalnız süreç başlayacaksa yazılır (koşmayan iş kimliği sahiplenmez).
+      if (is.tur === 'hafif' && !bizim) { await kimlikKaydet(io, is.dis_seans_id); bizim = true }
+      const akis: Surec = io.surec(argumanlar(is, ikili, istemSec(is), { devamEt }), is.klasor, ortamEkleri(hedef))
       const it = typeof akis[Symbol.asyncIterator] === 'function' ? (akis[Symbol.asyncIterator] as () => Surec)() : akis
       let kesildi = false
       const durdur = () => { kesildi = true; kira?.cancel(); kira = null; void it.return?.() }
@@ -229,9 +400,13 @@ export function arkaPlanKur(istek: Istek, senkYap?: SenkYap, kapi: KlasorKapisi 
       const yol = `${ev}/${YOKLAYAN_DOSYASI}`
       let kayit: unknown = null
       try { kayit = JSON.parse(await io.dosyaOku(yol)) } catch { kayit = null }
-      const karar = yoklayanKarari(kayit, oturum, simdi, SURUM)
+      // 0.1.34 (çok hesap §3.5): eşit sürümde varsayılan profildeki pencere kilidi devralır. Kendi klasörü bilinmiyorsa en düşük öncelik
+      // (`ozel`): böyle bir pencere iş alsa da koşamaz (açık mı kontrolü emin olamaz, iş `atlandi` biter).
+      const kendi = await kendiAyarOku(io)
+      const ayarTuru: 'varsayilan' | 'ozel' = kendi && !kendi.ozel ? 'varsayilan' : 'ozel'
+      const karar = yoklayanKarari(kayit, oturum, simdi, SURUM, ayarTuru)
       if (!karar.yokla) return
-      if (karar.yaz) { try { await io.dosyaYaz(yol, JSON.stringify({ oturum, at: new Date(simdi).toISOString(), surum: SURUM })) } catch { /* yazılamazsa yine yoklar */ } }
+      if (karar.yaz) { try { await io.dosyaYaz(yol, JSON.stringify({ oturum, at: new Date(simdi).toISOString(), surum: SURUM, ayar: ayarTuru })) } catch { /* yazılamazsa yine yoklar */ } }
       if (kosanlar.size >= ES_ZAMANLI_TAVAN) return
       // A4 (0.1.24): yoklayan sürümünü bildirir; sunucu bu bilgisayarda gördüğü en yüksek sürümden düşük olana iş vermez (`neden: eski_surum`).
       const y = await istek(io, await jeton(io, token), '/api/pencere-isi/yokla', 'POST', { dis_seans_id: oturum, turler: ['yeni', 'devam', 'hafif'], eklenti_surum: SURUM }, 8_000)

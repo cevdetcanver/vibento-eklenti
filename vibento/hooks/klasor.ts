@@ -14,6 +14,8 @@
 //   · `klasorKapisiYerel(io, cwd, oturumKimligi)`: AĞ YOK, YAZMA YOK. Karar klasörünü depodan okur (yoksa verilen `cwd`), karar verir.
 //   · `klasorKarariVer(io, klasor, oturumKimligi)`: verilen klasör için karar (karar klasörü aranmaz): kuyruk kaydı ve arka plan işi.
 //   · `pencereKapisi(kaynak)`: araç kancası, şerit ve komut için; `$` çağrılarını kendisi güvenle yapar, hiç atmaz.
+//   · `listeyiDene(io, oturumKimligi)` / `listeDenendi()` (0.1.34, çok hesap §3.8): şerit ve `session.start` için liste denemesi;
+//     aynı anda tek istek (kapının tazelemesiyle ortak). Liste denenmeden şerit çizilmez.
 //
 // Her hata KAPALI'dır: hiçbir hata kolu AÇIK dönmez. Liste çekilemezse depodaki liste kullanılır; depo da yoksa liste boştur.
 // =====================================================================
@@ -135,8 +137,15 @@ export async function pencereKapisi(kaynak: {
   }
 }
 
+/** Liste isteğinin istediği yetenekler (şerit ve `session.start` tam `Io` kurmaz). */
+export type ListeIo = Pick<Io, 'simdi' | 'depoOku' | 'depoYaz' | 'istek' | 'sonra'>
+
+// 0.1.34 (çok hesap §3.8): bu süreçte liste isteği en az bir kez TAMAMLANDI mı (başarı ya da hata; jeton yoksa da) ve uçuştaki tek istek.
+let listeDenendiMi = false
+let ucustaki: Promise<boolean> | null = null
+
 /** `GET /api/kapsam/klasorler`: yalnız jetonla, gövdesiz. Dönüş yanıt metni ya da null (hata, süre aşımı, 2xx değil). Hiç atmaz. */
-async function listeIste(io: Io, token: string): Promise<string | null> {
+async function listeIste(io: ListeIo, token: string): Promise<string | null> {
   let zaman: { cancel(): void } | null = null
   try {
     const y = await Promise.race([
@@ -159,14 +168,103 @@ function listeVar(eski: unknown): eski is { alindi: number } {
   return l.surum === KLASOR_DEPO_SURUMU && typeof l.alindi === 'number' && Number.isFinite(l.alindi) && Array.isArray(l.klasorler)
 }
 
+/** Listeyi bir kez çeker ve depoya yazar (jeton yoksa istek yok). Dönüş: liste yazıldı mı. Hata sessiz: depodaki liste kalır. Hiç atmaz. */
+async function listeCekGovdesi(io: ListeIo, simdi: number): Promise<boolean> {
+  try {
+    const k = (await io.depoOku(BAGLANTI_ANAHTARI)) as { token?: unknown } | null | undefined
+    const token = typeof k?.token === 'string' && k.token.length > 0 ? k.token : null
+    if (!token) return false
+    const metin = await listeIste(io, token)
+    if (metin === null) return false
+    let govde: unknown = null
+    try { govde = JSON.parse(metin) } catch { return false }
+    const klasorler = listeOku(govde)
+    if (!klasorler) return false
+    await io.depoYaz(LISTE_DEPO_ANAHTARI, { surum: KLASOR_DEPO_SURUMU, alindi: simdi, klasorler })
+    return true
+  } catch {
+    // liste tazelenemedi: depodaki liste kullanılır
+    return false
+  }
+}
+
+/**
+ * Aynı anda tek liste isteği (0.1.34, çok hesap §3.8): uçuşta bir istek varsa onu bekler, yoksa yenisini başlatır. İstek tamamlanınca
+ * (başarı, hata ya da jetonsuz) `listeDenendi()` true olur. Dönüş: liste yazıldı mı. Hiç atmaz.
+ */
+function listeCek(io: ListeIo, simdi: number): Promise<boolean> {
+  if (ucustaki) return ucustaki
+  sonDeneme = simdi
+  const istek: Promise<boolean> = listeCekGovdesi(io, simdi)
+    .catch(() => false)
+    .then((yazildi) => {
+      listeDenendiMi = true
+      if (ucustaki === istek) ucustaki = null
+      return yazildi
+    })
+  ucustaki = istek
+  return istek
+}
+
+/** Bu süreçte iş klasörü listesi isteği en az bir kez tamamlandı mı (başarı ya da hata; jeton yoksa da "denendi"). */
+export function listeDenendi(): boolean {
+  return listeDenendiMi
+}
+
+/**
+ * İş klasörü listesini dener (0.1.34, çok hesap §3.8): şerit (liste hiç yokken, beklemeden) ve motorun `session.start` kancası çağırır.
+ * Aynı anda tek istek (uçuştaki beklenir); 30 sn kuralı (`LISTE_YOK_DENEME_MS`) geçerli; jeton yoksa istek yapılmaz ve "denendi"
+ * sayılır. Kapı kararına dokunmaz (liste gelene kadar pencere KAPALI). Hiç atmaz ve HER kolda (başarı, hata, jetonsuz, 30 sn kuralı,
+ * beklenmeyen hata) dönüşte "denendi" olur (§4.2-4). Bu çağrının başlattığı istek listeyi YAZDIYSA oturum "görüldü" sayılır: aynı
+ * oturumun ilk kapısı az önce gelen listeyi ikinci kez çekmez (yazılamadıysa ilk kapı bugünkü gibi yeniden dener).
+ */
+export async function listeyiDene(io: ListeIo, oturumKimligi: unknown): Promise<void> {
+  try {
+    if (ucustaki) { await ucustaki; return }
+    const simdi = await io.simdi()
+    if (simdi - sonDeneme < LISTE_YOK_DENEME_MS) return
+    const yazildi = await listeCek(io, simdi)
+    if (yazildi && typeof oturumKimligi === 'string' && oturumKimligi.length > 0) gorulenOturumlar.add(oturumKimligi)
+  } catch {
+    // liste denenemedi: kapı yeniden dener; şerit "denendi" ile bugünkü davranışa döner
+  } finally {
+    listeDenendiMi = true
+  }
+}
+
+/**
+ * Uçuştaki liste isteğini en çok `LISTE_ISTEK_MS` bekler (§4.2-4): klasik kancaların kapısı başkasının başlattığı isteğe takılmaz,
+ * süre dolunca eldeki depoyla karar verir. Hiç atmaz.
+ */
+async function sinirliBekle(io: ListeIo, istek: Promise<unknown>): Promise<void> {
+  let zaman: { cancel(): void } | null = null
+  try {
+    await Promise.race([
+      istek.then(() => {}, () => {}),
+      new Promise<void>((coz) => { zaman = io.sonra(LISTE_ISTEK_MS, () => coz()) }),
+    ])
+  } catch {
+    // bekleme bozuldu: eldeki depoyla karar
+  } finally {
+    ;(zaman as { cancel(): void } | null)?.cancel()
+  }
+}
+
 /**
  * İş klasörü listesini gerekirse tazeler: bu oturumun ilk kapısında (pencere açılışı); depoda okunabilir liste yoksa her kapıda, en çok
  * 30 sn'de bir (§3.12-3); liste 24 saatten eskiyse en çok 10 dakikada bir. Hata sessiz: depodaki liste kalır. Jeton yoksa istek yok.
+ * 0.1.34: istek `listeCek` üzerinden (aynı anda tek istek). Uçuşta başkasının başlattığı istek varsa yenisi açılmaz; o istek en çok
+ * `LISTE_ISTEK_MS` beklenir, sonra eldeki depoyla karar verilir (§4.2-4).
  */
 async function listeTazele(io: Io, oturumKimligi: unknown): Promise<void> {
   try {
     const simdi = await io.simdi()
     const ilk = typeof oturumKimligi === 'string' && oturumKimligi.length > 0 && !gorulenOturumlar.has(oturumKimligi)
+    if (ucustaki) {
+      if (ilk) gorulenOturumlar.add(oturumKimligi as string)
+      await sinirliBekle(io, ucustaki)
+      return
+    }
     let eski: unknown
     try { eski = await io.depoOku(LISTE_DEPO_ANAHTARI) } catch { eski = undefined }
     const alindi = listeVar(eski) ? eski.alindi : null
@@ -175,17 +273,8 @@ async function listeTazele(io: Io, oturumKimligi: unknown): Promise<void> {
     if (!ilk && !bayat) return
     if (!ilk && simdi - sonDeneme < (var_ ? LISTE_DENEME_ARALIGI_MS : LISTE_YOK_DENEME_MS)) return
     if (ilk) gorulenOturumlar.add(oturumKimligi as string)
-    sonDeneme = simdi
-    const k = (await io.depoOku(BAGLANTI_ANAHTARI)) as { token?: unknown } | null | undefined
-    const token = typeof k?.token === 'string' && k.token.length > 0 ? k.token : null
-    if (!token) return
-    const metin = await listeIste(io, token)
-    if (metin === null) return
-    let govde: unknown = null
-    try { govde = JSON.parse(metin) } catch { return }
-    const klasorler = listeOku(govde)
-    if (!klasorler) return
-    await io.depoYaz(LISTE_DEPO_ANAHTARI, { surum: KLASOR_DEPO_SURUMU, alindi: simdi, klasorler })
+    // §4.2-9: depo okunurken başkası istek başlatmış olabilir (`listeCek` o zaman ONU döndürür); kapı her kolda sınırlı bekler.
+    await sinirliBekle(io, listeCek(io, simdi))
   } catch {
     // liste tazelenemedi: depodaki liste kullanılır
   }

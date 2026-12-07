@@ -11,13 +11,15 @@ import type { Io } from './io.ts'
 // 0.1.27 (`docs/sozlesme-okuma-komutu.md`): `komut` üçüncü argümanla standart girdi ve ortam taşır (yalnız okuma komutu kullanır).
 import { komutSecenegi } from './io.ts'
 import { SURUM, sunucuAdresi } from './esleme-mantik.mjs'
-import { KURULU_KAYDI, kuruluSurumOku, surumGecerli, surumSatiri } from './surum-mantik.mjs'
+import { KURULU_KAYDI_ALT_YOLU, kuruluSurumOku, surumGecerli, surumSatiri } from './surum-mantik.mjs'
+// 0.1.34 (`docs/sozlesme-cok-hesap.md`): pencerenin kendi Claude ayar klasörü ve ortak ayar klasörü kaydı.
+import { AYAR_KAYDI_DOSYASI, ayarKaydiEkle, kendiAyar } from './ayar-mantik.mjs'
 import { acilisCiktisi, pencereMesajiMetni, istemSinifi, ideBaglamiSoy } from './olay-mantik.mjs'
 import { KART_DEPO_ANAHTARI, acikSoruGuncelle, kartDurumu, kartPencereOku, kartPlani, sonKartlarOku } from './kart-mantik.mjs'
 import { kartKaydet, seritKaydet } from './kart.tsx'
 // 0.1.33 (`docs/sozlesme-esitleme-kapsami.md` §3): klasör kapısı. KAPALI pencereden makineden hiçbir şey çıkmaz (eşleme uçları hariç).
 // 0.1.33 (§3.12-1): karar pencerenin AÇILDIĞI klasöre göre verilir (oturum kökü; `adayKlasor`), oturum içinde değişmez.
-import { adayKlasor, kararKlasoru, klasorKapisi, klasorKapisiYerel, klasorSunucusu, pencereKapisi } from './klasor.ts'
+import { adayKlasor, kararKlasoru, klasorKapisi, klasorKapisiYerel, klasorSunucusu, listeyiDene, pencereKapisi } from './klasor.ts'
 import {
   KLASOR_DEPO_ANAHTARI, LISTE_DEPO_ANAHTARI, ertelemeAnahtari, ertelendiMi, kapaliAcilisSatiri, kararKlasoruAnahtari, klasorKomutu,
   klasorRetMetni,
@@ -92,17 +94,43 @@ const turKimligiYaz = async (io: Io, seansId: unknown, kimlik: string) => {
 // Sürüm satırı (0.1.24): çalışan / kurulu / raftaki sürüm istem kutusunun altında. Görünümdür: konuşmaya girmez, hata turu bozmaz.
 // 0.1.26 (D2d madde 4): satırın sonunda Vekâlet göstergesi (`vekalet-mantik.mjs`); her çizimde saate göre yeniden kurulur, süresi dolan
 // parça kendiliğinden düşer. Değer yalnız ekrana gider: bağlama, gövdeye ve karara girmez.
-const surumGoster = async (io: Io, raf: string | null, vekalet: string | null) => {
+// 0.1.34 (çok hesap §3.6): "kurulu" sürüm pencerenin KENDİ ayar klasörünün eklenti kaydından okunur (bilinmiyorsa varsayılan
+// `<ev>/.claude`). Ortam değeri süreç boyunca değişmez: `ortam` taşıyan kurulumdan (açılış, tur sonu) okunan değer, `ortam` taşımayan
+// kurulumda (istem) da kullanılır; hiç okunmadıysa varsayılan klasör. Bellek `register` başına (eklenti yeniden yüklenince boşalır).
+type OrtamBellegi = { deger: string | null | undefined }
+const surumGoster = async (io: Io, raf: string | null, vekalet: string | null, bellek: { son: OrtamBellegi | null } = { son: null }) => {
   try {
     if (!io.durum) return
     const ev = await io.evKlasoru()
-    const a = ev?.includes('\\') ? '\\' : '/'
-    const kurulu = ev ? kuruluSurumOku(await io.dosyaOku(`${ev}${a}${KURULU_KAYDI.split('/').join(a)}`).catch(() => null)) : null
+    if (io.ortam) {
+      try { bellek.son = { deger: await io.ortam('CLAUDE_CONFIG_DIR') } } catch { /* bilinmiyor: önceki değer ya da varsayılan */ }
+    }
+    const ayarYolu = kendiAyar(ev, bellek.son?.deger ?? null)?.yol ?? kendiAyar(ev, null)?.yol ?? null
+    const a = ayarYolu?.includes('\\') ? '\\' : '/'
+    const kurulu = ayarYolu ? kuruluSurumOku(await io.dosyaOku(`${ayarYolu}${a}${KURULU_KAYDI_ALT_YOLU.split('/').join(a)}`).catch(() => null)) : null
     // Saat okunamazsa parça düşer, sürüm satırı yine çizilir.
     let simdi = Number.NaN
     try { simdi = await io.simdi() } catch { /* görünüm */ }
     io.durum(durumSatiri(surumSatiri({ calisan: SURUM, kurulu, raf }), vekaletParcasi(vekalet, simdi)))
   } catch { /* görünüm */ }
+}
+
+// 0.1.34 (çok hesap §3.7): özel profildeki pencere (`CLAUDE_CONFIG_DIR` dolu) kendi ayar klasörünün yolunu ortak kayda yazar
+// (`~/.vibento/ayar-klasorleri.json`): öbür hesapların pencereleri "pencere açık mı" kontrolünde ve hedef seçiminde bu klasörü görsün.
+// Yalnız yol (sır değil), yerel dosya (ağ yok): KAPALI klasördeki pencere de yazar. Varsayılan profil yazmaz; aynı yol 24 saatten
+// tazeyse hiç yazılmaz. Her hata sessiz: tur bozulmaz.
+const ayarKaydiYaz = async (io: Io) => {
+  try {
+    if (!io.ortam) return
+    const ev = await io.evKlasoru()
+    const kendi = kendiAyar(ev, await io.ortam('CLAUDE_CONFIG_DIR'))
+    if (!ev || !kendi?.ozel) return
+    const yol = `${ev}/${AYAR_KAYDI_DOSYASI}`
+    let ham: string | null = null
+    try { ham = await io.dosyaOku(yol) } catch { ham = null }
+    const yeni = ayarKaydiEkle(ham, kendi.yol, await io.simdi())
+    if (yeni !== null) await io.dosyaYaz(yol, yeni)
+  } catch { /* kayıt yazılamazsa öbür pencereler bu klasörü yalnız ev taramasıyla görür */ }
 }
 
 export const register: Register = (on, options) => {
@@ -121,6 +149,8 @@ export const register: Register = (on, options) => {
   // Anahtar reddedildi: başka pencere yenilediyse olay yeni anahtarla bir kez yeniden gider, pencere boşa düşmez (tarama Ek 9 O3); değilse bağlantı silinir.
   // Sunucunun bildirdiği son yayın (kanca yanıtı `eklenti_son_surum`); bilinmeden satır yalnız çalışan sürümü yazar.
   let rafSurum: string | null = null
+  // 0.1.34 (çok hesap §3.6): sürüm satırının okuduğu kendi ayar klasörü değeri (surumGoster).
+  const ortamBellegi: { son: OrtamBellegi | null } = { son: null }
   // 0.1.26 (D2d madde 4): son bilinen Vekâlet bitişi (yalnız gösterge). YALNIZ `vekalet_iste` taşıyan isteğin yanıtından güncellenir:
   // alan varsa değer (null siler), alan yoksa (ağ hatası, eski sunucu) son değer kalır ve süresi dolunca satırdan kendiliğinden düşer.
   let vekaletBitis: string | null = null
@@ -209,6 +239,15 @@ export const register: Register = (on, options) => {
         argumentHint: '[kaldir <no|yol> | cevir <no|yol> | bagla [yol] | sorma [yol]]',
       })
     } catch { /* komut kaydedilemezse şerit yine çalışır */ }
+    // 0.1.34 (çok hesap §3.8): iş klasörü listesi isteği hemen başlar, BEKLENMEZ (eklenti yeniden yüklenince liste hemen gelsin; şerit
+    // liste denenmeden çizilmez). Yalnız jetonla GET (klasör gitmez); hata sessiz.
+    try {
+      const oturum = await $.session.id().catch(() => null)
+      void listeyiDene({
+        simdi: () => $.clock.now(), depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v),
+        istek: (u, s) => $.http.fetch(u, s), sonra: (ms, fn) => $.clock.after(ms, fn),
+      }, oturum)
+    } catch { /* liste kapıda ya da şeritte yeniden denenir */ }
     return next(e)
   }).catch(async ($, e, next) => {
     await hataYaz({ depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v) }, await $.session.id().catch(() => null), 'session.start', next.error, next.called)
@@ -263,15 +302,18 @@ export const register: Register = (on, options) => {
       mcpBagla: async () => { await $.mcp.connect('vibento') },
       oturumKoku: () => $.session.root(),
       surec: (argv, cwd, env) => $.process.spawn({ argv, cwd, env }) as unknown as Surec,
-      // Motor kuralı: `$.env.get` sabit ad ister; arka planın okuduğu iki ad burada sayılır.
-      ortam: async (ad) => (ad === 'CLAUDE_CODE_EXECPATH' ? $.env.get('CLAUDE_CODE_EXECPATH') : ad === 'VIBENTO_ARKA_PLAN' ? $.env.get('VIBENTO_ARKA_PLAN') : null),
+      // Motor kuralı: `$.env.get` sabit ad ister; arka planın okuduğu üç ad burada sayılır (0.1.34: kendi Claude ayar klasörü).
+      ortam: async (ad) => (ad === 'CLAUDE_CODE_EXECPATH' ? $.env.get('CLAUDE_CODE_EXECPATH') : ad === 'VIBENTO_ARKA_PLAN' ? $.env.get('VIBENTO_ARKA_PLAN')
+        : ad === 'CLAUDE_CONFIG_DIR' ? $.env.get('CLAUDE_CONFIG_DIR') : null),
       durum: (t) => $.ui.status(t),
     }
     // Yeni oturum (açılış, sürdürme, temizleme, daraltma): önceki oturumun Vekâlet değeri bu oturum için BİLİNMİYOR, satırdan düşer
     // (D2d güvenlik taraması, bilgi notu: eşlemesi olmayan ya da anahtarı reddedilen pencerede eski "Vekâlet açık" yazısı kalıyordu).
     // Sunucu yanıtlarsa aşağıda yeniden yazılır.
     vekaletBitis = null
-    await surumGoster(io, rafSurum, vekaletBitis)
+    await surumGoster(io, rafSurum, vekaletBitis, ortamBellegi)
+    // 0.1.34 (çok hesap §3.7): bağlantıdan ve klasör kapısından bağımsız, yerel; hata sessiz.
+    await ayarKaydiYaz(io)
     try {
       const kod = await esleme.acilis(io)
       if (kod) return bagla(r, kod)
@@ -289,7 +331,7 @@ export const register: Register = (on, options) => {
       // 0.1.26 (D2d madde 4): Vekâlet göstergesinin bitişi de her açılışta istenir; yanıt yalnız satıra gider.
       const { y, k } = await ilet(io, bagli, e as unknown as Record<string, unknown>, { ad_listesi_iste: true, vekalet_iste: true, klasor_karari: klasor.kaynak })
       if (y !== 'reddedildi') vekaletKaydet(y.govde)
-      await surumGoster(io, rafSurum, vekaletBitis)
+      await surumGoster(io, rafSurum, vekaletBitis, ortamBellegi)
       // Anahtar reddedildi: pencere sessizce kopmasın, kod bu açılışta gelsin (eskiden ikinci bir konuşma gerekiyordu; 2 Kas ölçüldü).
       if (y === 'reddedildi') return bagla(r, await esleme.istem(io))
       await adListesiniKaydet(io, e.session_id, y.govde)
@@ -338,7 +380,7 @@ export const register: Register = (on, options) => {
       durum: (t) => $.ui.status(t),
     }
     // Her istemde: güncelleme bu arada indiyse satır "yeniden yükle" der (tek küçük dosya okuması).
-    await surumGoster(io, rafSurum, vekaletBitis)
+    await surumGoster(io, rafSurum, vekaletBitis, ortamBellegi)
     // Yeni istem: eski kartın düğmesi kalkar (görünüm; hata turu bozmaz).
     try { await update($, sonSoru, () => '') } catch { /* görünüm */ }
     try { await update($, sonKartlar, () => []) } catch { /* görünüm */ }
@@ -384,7 +426,7 @@ export const register: Register = (on, options) => {
       await kanitSurumuKaydet(io, e.session_id, y.govde)
       // Vekâlet bitişi de yalnız BU istekte istendiyse alınır; satır yanıttan sonra yeniden çizilir (görünüm, hata turu bozmaz).
       if (ek.vekalet_iste === true) vekaletKaydet(y.govde)
-      await surumGoster(io, rafSurum, vekaletBitis)
+      await surumGoster(io, rafSurum, vekaletBitis, ortamBellegi)
       // Öncelik: ad kapısı > onay kararı > pencere mesajı; o turda tek çıktı (değişmez 2, 10, 13). Her hata: durdurma yok.
       const kapi = kapiKarari(hazir, y.govde, e.prompt)
       const adim = kapi.yerel
@@ -491,7 +533,8 @@ export const register: Register = (on, options) => {
       mcpBagla: async () => { await $.mcp.connect('vibento') },
       oturumKoku: () => $.session.root(),
       surec: (argv, cwd, env) => $.process.spawn({ argv, cwd, env }) as unknown as Surec,
-      ortam: async (ad) => (ad === 'CLAUDE_CODE_EXECPATH' ? $.env.get('CLAUDE_CODE_EXECPATH') : ad === 'VIBENTO_ARKA_PLAN' ? $.env.get('VIBENTO_ARKA_PLAN') : null),
+      ortam: async (ad) => (ad === 'CLAUDE_CODE_EXECPATH' ? $.env.get('CLAUDE_CODE_EXECPATH') : ad === 'VIBENTO_ARKA_PLAN' ? $.env.get('VIBENTO_ARKA_PLAN')
+        : ad === 'CLAUDE_CONFIG_DIR' ? $.env.get('CLAUDE_CONFIG_DIR') : null),
       durum: (t) => $.ui.status(t),
     }
     try {
@@ -505,7 +548,7 @@ export const register: Register = (on, options) => {
       if (y === 'reddedildi') return r
       // Kanca yanıtı raftaki sürümü taşır: satır tur bitince de tazelenir (yeniden yüklenen pencere ilk turunda "güncel"i görür).
       // Vekâlet parçası burada yalnız son bilinen değerle yeniden çizilir (Stop yanıtından değer alınmaz; süresi dolduysa düşer).
-      await surumGoster(io, rafSurum, vekaletBitis)
+      await surumGoster(io, rafSurum, vekaletBitis, ortamBellegi)
       // Sohbet kaydı arka planda (tur beklemez); aynı dosyada ikinci eşitleme başlamaz (senk.ts).
       // Pencere boşa düştü: uyandırma yoklaması başlar (Realtime yerine; mod ortamında WebSocket yok).
       uyandirma.basla(io, k.token, e.session_id)

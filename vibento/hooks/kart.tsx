@@ -14,9 +14,10 @@ import { uyandirmaMetniMi } from './olay-mantik.mjs'
 import { BAGLANTI_ANAHTARI, sunucuAdresi } from './esleme-mantik.mjs'
 import { altinSonucu, hataYaz } from './hata.ts'
 import {
-  GENIS_SERIT_ACIKLAMASI, KLASOR_DEPO_ANAHTARI, SERIT_ACIKLAMASI, baglanabilirMi, ertelemeAnahtari, ertelemeEkle, genisSeritBasligi, kararYaz, seritBasligi,
+  GENIS_SERIT_ACIKLAMASI, KLASOR_DEPO_ANAHTARI, LISTE_DEPO_ANAHTARI, SERIT_ACIKLAMASI, baglanabilirMi, ertelemeAnahtari, ertelemeEkle, genisSeritBasligi, kararYaz,
+  seritBasligi,
 } from './klasor-mantik.mjs'
-import { pencereKapisi } from './klasor.ts'
+import { listeDenendi, listeyiDene, pencereKapisi, type ListeIo } from './klasor.ts'
 
 const ISTEK_ZEMINI = 'diffRemovedDimmed'
 const BANT_YAZISI = '#10241c'
@@ -396,8 +397,17 @@ export const kartKaydet = (on: On) => {
 // Düğmeler YALNIZ yerel karar yazar (ağ yok): "Bağla" ve "Bu klasörü sorma" kalıcı kararı (`kararYaz`), "Şimdi değil" yalnız bu
 // pencerenin ertelemesini. Kararı ajanın, başka pencerenin ya da sunucunun yazabileceği bir yol yoktur: tek yazıcı insanın basışıdır
 // (ve `/vibento-klasorler`, yalnız istem kutusundan). Herhangi bir hatada şerit çizilmez; pencere KAPALI kalır (kancalar kendi kapısına bakar).
+// 0.1.34 (çok hesap §3.8; eşitlemenin kapsamı §3.15 bulgu 1): depoda iş klasörü listesi HİÇ yokken ve bu süreçte liste isteği henüz
+// tamamlanmadıysa şerit çizilmez; istek arkada başlar (beklenmez), bitince çizim yenilenir. Kapı kararı değişmez.
+// `secenek`: liste denemesinin iki fonksiyonu (verilmezse klasor.ts'tekiler).
 // =====================================================================
-export const seritKaydet = (on: On) => {
+export type SeritSecenegi = {
+  listeDenendi?: () => boolean
+  listeyiDene?: (io: ListeIo, oturumKimligi: unknown) => Promise<void>
+}
+export const seritKaydet = (on: On, secenek: SeritSecenegi = {}) => {
+  const denendiMi = secenek.listeDenendi ?? listeDenendi
+  const dene = secenek.listeyiDene ?? listeyiDene
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     try {
       // Anket şeridi tutuyorsa yol verilir.
@@ -410,6 +420,18 @@ export const seritKaydet = (on: On) => {
       const oturum = pencere.oturum
       const durum = pencere.sonuc
       if (cwd === null || durum.durum !== 'kapali' || !durum.soru) return next(e)
+      // Liste hiç yokken ve henüz denenmediyse şerit yok: istek arkada, bitince yeniden çizim (§3.8). Pencere KAPALI kalır.
+      const liste = await $.store.get(LISTE_DEPO_ANAHTARI)
+      if ((liste === undefined || liste === null) && !denendiMi()) {
+        void dene({
+          simdi: () => $.clock.now(), depoOku: (k) => $.store.get(k), depoYaz: (k, v) => $.store.set(k, v),
+          istek: (u, s) => $.http.fetch(u, s), sonra: (ms, fn) => $.clock.after(ms, fn),
+        }, oturum).catch(() => {}).then(() => {
+          // §4.2-4: yalnız "denendi" olduysa yeniden çiz (deneme denendi yapmadıysa sonsuz çizim döngüsü olmasın).
+          try { if (denendiMi()) $.ui.invalidate('ui.render') } catch { /* görünüm */ }
+        })
+        return next(e)
+      }
       // Geniş klasör bağlanamaz (§3.12-2): ayrı metin, yalnız "Şimdi değil" ve "Bu klasörü sorma".
       const genis = !baglanabilirMi(cwd)
       const { Box, Text, Button } = $.ui.resolve(e)
