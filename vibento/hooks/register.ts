@@ -163,6 +163,8 @@ export const register: Register = (on, options) => {
   const ilet = async (io: Io, k: Baglanti, olay: Record<string, unknown>, ek?: Record<string, unknown>) => {
     const y = await olaylar.ilet(io, k, olay, ek)
     if (y !== 'reddedildi') {
+      // 0.1.35 (ortak anahtar §3.2): sunucunun kabul ettiği anahtar ortak başlık dosyasında tutulur (çok hesapta öbür hesap ezdiyse düzelir).
+      if (y.kod >= 200 && y.kod < 300) await esleme.jetonKabulEdildi(io, k)
       if (surumGecerli(y.govde?.eklenti_son_surum)) rafSurum = y.govde.eklenti_son_surum
       await kartDurumuYaz(io, y.govde, k.baglanti_id)
       return { y, k }
@@ -172,7 +174,10 @@ export const register: Register = (on, options) => {
     const taze = { ...k, token: yeni }
     const y2 = await olaylar.ilet(io, taze, olay, ek)
     if (y2 === 'reddedildi') await esleme.jetonReddedildi(io, yeni)
-    else await kartDurumuYaz(io, y2.govde, k.baglanti_id)
+    else {
+      if (y2.kod >= 200 && y2.kod < 300) await esleme.jetonKabulEdildi(io, taze)
+      await kartDurumuYaz(io, y2.govde, k.baglanti_id)
+    }
     return { y: y2, k: taze }
   }
 

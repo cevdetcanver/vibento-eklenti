@@ -9,9 +9,22 @@
 
 export const ISTEMCI = 'claude-code';
 // `.claude-plugin/plugin.json` sürümüyle aynı (test denetler); sunucuya `istemci_surum` olarak gider.
-export const SURUM = '0.1.34';
+export const SURUM = '0.1.35';
 export const BAGLANTI_ANAHTARI = 'vibento.baglanti';
 export const ESLEME_ANAHTARI = 'vibento.esleme';
+// Ortak başlık dosyasındaki anahtarın hangi bağlantıya ait olduğu: yalnız aynı bağlantının anahtarı benimsenir (tarama Ek 9 Y1). Sunucuya zararsız ek başlık.
+export const BAGLANTI_BASLIGI = 'X-Vibento-Baglanti';
+// 0.1.35 (sözleşme docs/sozlesme-ortak-anahtar.md §3.4): kopan bağlantının anahtarsız "mezar kaydı" ve ömrü. Çok hesaplı bilgisayarda kopan
+// hesap, aynı bağlantının anahtarı ortak dosyaya gelince yeniden eşleme istemeden toparlanır.
+export const KOPAN_ANAHTARI = 'vibento.kopan-baglanti';
+export const KOPAN_KAYIT_GUN = 7;
+// 0.1.35 (§3.2): sunucunun kabul ettiği anahtar için ortak başlık dosyasına en çok bu aralıkla bakılır. Aralık yalnız art arda gelen olaylarda
+// okuma sayısını sınırlar; dosyanın ne zaman düzeleceğini belirleyen, geçerli anahtarı tutan hesabın bir sonraki KABUL edilen olayıdır (§6).
+export const BASLIK_BAKIS_MS = 2_000;
+// 0.1.35 (§3.7): "var ama okunamadı" yalnız GEÇİCİ sayılır. Bizim yazdığımız dosya ~150 bayttır: bundan büyük dosya çöptür; aynı süreçte üst
+// üste bu kadar okunamayan dosya da kalıcı bozuktur. İkisinde de dosya anahtarsız sayılır ki açılış ve K2 üstüne yazabilsin (denetim 8 Ara).
+export const BASLIK_AZAMI_BAYT = 4_096;
+export const OKUNAMAYAN_TAVANI = 3;
 export const VARSAYILAN_SUNUCU = 'https://vibento.app';
 export const EN_KISA_ARALIK_SN = 5;
 export const YAVASLA_EK_SN = 5;
@@ -107,6 +120,89 @@ export function teslimYanitiOku(durum, metin) {
 export function baglantiGecerli(kayit) {
   return !!kayit && typeof kayit === 'object' && typeof kayit.token === 'string' && JETON.test(kayit.token)
     && typeof kayit.baglanti_id === 'string' && UUID.test(kayit.baglanti_id) && typeof kayit.sunucu === 'string';
+}
+
+/**
+ * Ortak başlık dosyasının durumu. `yok`: dosya yok ya da anahtarsız (boş, bozuk, anahtarı biçimsiz). `okunamadi`: dosya VAR ama okunamadı
+ * (kilit, yarım yazım; `esleme.ts` `baslikOku` üretir): içinde başka hesabın ya da başka bağlantının anahtarı olabilir, hiçbir kural bu
+ * durumda yazmaz, silmez, benimsemez (§3.7). `var`: anahtarlı; `baglanti_id` dosyadaki kimlik, yoksa null.
+ * @typedef {{ tur: 'yok' } | { tur: 'okunamadi' } | { tur: 'var', token: string, baglanti_id: string | null }} Baslik
+ */
+
+/**
+ * Ortak başlık dosyasının içeriği (0.1.35, ortak anahtar §3). Bozuk, boş ya da anahtarı biçimsiz metin "anahtarsız"dır (`yok`).
+ * Değer hiçbir zaman metne girmez.
+ * @param {unknown} metin
+ * @returns {{ tur: 'yok' } | { tur: 'var', token: string, baglanti_id: string | null }}
+ */
+export function baslikCoz(metin) {
+  const v = typeof metin === 'string' ? json(metin) : null;
+  const a = v ? v.Authorization : null;
+  if (typeof a !== 'string' || !a.startsWith('Bearer ')) return { tur: 'yok' };
+  const token = a.slice(7);
+  if (!JETON.test(token)) return { tur: 'yok' };
+  const kimlik = v[BAGLANTI_BASLIGI];
+  return { tur: 'var', token, baglanti_id: typeof kimlik === 'string' && UUID.test(kimlik) ? kimlik : null };
+}
+
+/**
+ * K1 (§3.1): açılışta ortak dosya depodaki bağlantıyla yazılır mı. Yalnız dosya AYNI bağlantının BAŞKA anahtarını taşırken yazılmaz:
+ * depodaki anahtar kanıtsızdır, öbür hesabın yazdığı geçerli anahtarı ezebilirdi (8 Ara olayı).
+ * @param {Baslik} baslik
+ * @param {{ token: string, baglanti_id: string }} depo
+ */
+export function acilistaBaslikYazilir(baslik, depo) {
+  if (baslik.tur === 'okunamadi') return false;
+  return !(baslik.tur === 'var' && baslik.baglanti_id === depo.baglanti_id && baslik.token !== depo.token);
+}
+
+/**
+ * K2 (§3.2): sunucunun az önce kabul ettiği bağlantı ortak dosyaya yazılır mı. Dosya anahtarsızsa ya da aynı bağlantının başka anahtarını
+ * taşıyorsa evet; başka bağlantının ya da kimliksiz bir anahtar taşıyorsa hayır (o dosyayı yalnız açılış yazar).
+ * @param {Baslik} baslik
+ * @param {{ token: string, baglanti_id: string }} k
+ */
+export function kabuldeBaslikYazilir(baslik, k) {
+  if (baslik.tur === 'okunamadi') return false;
+  if (baslik.tur === 'yok') return true;
+  return baslik.baglanti_id === k.baglanti_id && baslik.token !== k.token;
+}
+
+/**
+ * K5 (§3.6): yenileme ya da kurtarma yeni anahtarı aldıktan sonra ortak dosyaya yazar mı. Dosya AYNI bağlantının, bu hesabın ne eski ne yeni
+ * anahtarı olan ÜÇÜNCÜ bir anahtarını taşıyorsa yazılmaz: öbür hesap aynı anda yenilemiş olabilir, hangisinin geçerli olduğunu ilk istek
+ * gösterir (kabul: K2 dosyayı düzeltir; 401: dosyadaki benimsenir). Anahtarsız, kimliksiz ya da başka bağlantının dosyası bugünkü gibi yazılır.
+ * @param {Baslik} baslik
+ * @param {{ token: string, baglanti_id: string }} yeni
+ * @param {string} eskiToken
+ */
+export function yenilemedeBaslikYazilir(baslik, yeni, eskiToken) {
+  if (baslik.tur === 'okunamadi') return false;
+  if (baslik.tur === 'yok') return true;
+  if (baslik.baglanti_id !== yeni.baglanti_id) return true;
+  return baslik.token === eskiToken || baslik.token === yeni.token;
+}
+
+/**
+ * K4 (§3.4): mezar kaydı geçerli mi. Biçim, aynı sunucu ve ömür (`0 ≤ yaş < KOPAN_KAYIT_GUN`); gelecekten tarihli kayıt geçersizdir.
+ * @param {any} kayit
+ * @param {string} sunucu
+ * @param {number} simdi
+ */
+export function kopanGecerli(kayit, sunucu, simdi) {
+  if (!kayit || typeof kayit !== 'object') return false;
+  if (typeof kayit.baglanti_id !== 'string' || !UUID.test(kayit.baglanti_id) || kayit.sunucu !== sunucu) return false;
+  const yas = simdi - Date.parse(String(kayit.koptu_at ?? ''));
+  return Number.isFinite(yas) && yas >= 0 && yas < KOPAN_KAYIT_GUN * 86_400_000;
+}
+
+/**
+ * K4 (§3.4): mezar kaydı dosyadaki anahtarı benimseyebilir mi: yalnız dosya kaydın bağlantı kimliğini taşıyorsa (kimliksiz dosya benimsenmez).
+ * @param {{ baglanti_id: string }} kayit
+ * @param {Baslik} baslik
+ */
+export function kopanBenimser(kayit, baslik) {
+  return baslik.tur === 'var' && baslik.baglanti_id !== null && baslik.baglanti_id === kayit.baglanti_id;
 }
 
 function bekleyenBitisi(bekleyen, sunucu) {
