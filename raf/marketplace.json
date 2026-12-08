@@ -11,8 +11,8 @@
       "description": "Vibento — Claude Code oturumlarını Vibento işlerine bağlar: kaldığın yer, günlük, pencereler arası mesaj.",
       "source": {
         "source": "archive",
-        "url": "https://raw.githubusercontent.com/cevdetcanver/vibento-eklenti/main/raf/vibento-0.1.35.zip",
-        "sha256": "04eb1067c9a6a934ba709c73bbd6a6d1776830c7970818942d9ed969325b3513"
+        "url": "https://raw.githubusercontent.com/cevdetcanver/vibento-eklenti/main/raf/vibento-0.1.36.zip",
+        "sha256": "750bd347c27915c97c2f2c7a576953910ad1e1b82c43dc5197c866fad63e5d54"
       }
     }
   ]

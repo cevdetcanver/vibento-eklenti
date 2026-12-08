@@ -188,3 +188,54 @@ export function senkGovdesiTemizle(mesaj) {
   }
   return kopya;
 }
+
+// 0.1.36 (sözleşme docs/sozlesme-ofset-kardes.md §3 K2): konuşma başka bir hesap klasörüne taşındıysa sunucu, aynı konuşmanın ESKİ yoldaki
+// kaydından kaldığı yeri ÖNERİR. Sunucu dosyanın içini göremez; öneri ancak DİKİŞ tutarsa kullanılır: önerilen ofsetten hemen önceki bayt
+// satır sonudur ve sunucunun bildiği son mesaj (satır kimliği) ofsetten önceki kuyrukta durur. Tutmazsa dosya 0'dan, temiz durumla okunur.
+/** Dikiş doğrulanırken ofsetten geriye doğru okunan en çok bayt (bir okuma penceresi; son mesajın satırı büyük bir araç sonucu olabilir). */
+export const DIKIS_KUYRUK_BAYT = 2 * 1024 * 1024;
+
+/** Aynı dosyada dikiş tuttuğu hâlde devralan isteğin üst üste düşebileceği en çok koşu; sonrasında öneri bırakılır, dosya 0'dan okunur. */
+export const DEVRALMA_DENEME_TAVANI = 3;
+
+/**
+ * Dikiş tutuyor mu. Üç koşul birden: ① kuyruğun son baytı satır sonu ② sunucunun bildiği son eşitlenmiş mesajın satırı (`uuid` alanı
+ * `satirKimligi`'ne eşit) kuyrukta var ③ o satırın kuyrukta İLK geçtiği yerden kuyruğun sonuna kadar, o kimliği taşıyan satırlar DIŞINDA,
+ * ayrıştırıcının mesaj üreteceği hiçbir satır yok (`mesajSayar` 0 döner). ③ olmadan, eski yol kopyadan sonra yalnız mesaj dışı satır yazıp
+ * ilerlediyse yeni konuşmanın ilk mesajları atlanabilirdi (ikinci denetim, 8 Ara). İLK geçiş: aynı kimlik dökümde yeniden yazılabiliyor;
+ * son geçiş alınsaydı araya giren yeni mesaj görünmezdi (üçüncü denetim). Belirsizlikte (bozuk girdi, sayaç fırlatırsa) hayır: 0'dan okunur.
+ *
+ * @param {unknown} kuyruk dosyanın önerilen ofsetten hemen ÖNCEKİ baytları (en çok DIKIS_KUYRUK_BAYT; ilk satırı yarım olabilir)
+ * @param {unknown} satirKimligi sunucunun bildiği son eşitlenmiş mesajın dökümdeki satır kimliği
+ * @param {(metin: string) => number} mesajSayar verilen döküm metninden ayrıştırıcının üreteceği mesaj sayısı
+ * @returns {boolean}
+ */
+export function dikisDogrula(kuyruk, satirKimligi, mesajSayar) {
+  if (!(kuyruk instanceof Uint8Array) || kuyruk.length === 0) return false;
+  if (typeof satirKimligi !== 'string' || satirKimligi.length === 0) return false;
+  if (typeof mesajSayar !== 'function') return false;
+  if (kuyruk[kuyruk.length - 1] !== 0x0a) return false;
+  let satirlar;
+  try { satirlar = new TextDecoder('utf-8').decode(kuyruk).split('\n'); } catch { return false; }
+  const kimlikSatiriMi = (satir) => {
+    if (!satir.includes(satirKimligi)) return false;
+    try {
+      const kayit = JSON.parse(satir);
+      return !!kayit && typeof kayit === 'object' && kayit.uuid === satirKimligi;
+    } catch {
+      return false; // yarım ilk satır ya da döküm dışı satır: aday değil
+    }
+  };
+  const ilk = satirlar.findIndex(kimlikSatiriMi);
+  if (ilk < 0) return false;
+  // Sayım dışı kalan tek şey, ilk geçişle BAYT BAYT aynı olan yeniden yazımdır. Aynı kimliği taşıyan ama içeriği farklı satır (ör. fazladan
+  // bir blok) sayılır: sunucunun bilmediği bir mesaj taşıyabilir (dördüncü denetim turu).
+  const ilkSatir = satirlar[ilk];
+  const sonrasi = satirlar.slice(ilk + 1).filter((s) => s.trim().length > 0 && s !== ilkSatir);
+  if (sonrasi.length === 0) return true;
+  try {
+    return mesajSayar(`${sonrasi.join('\n')}\n`) === 0;
+  } catch {
+    return false;
+  }
+}

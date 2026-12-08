@@ -10,6 +10,7 @@
 import type { Io } from './io.ts'
 import {
   PENCERE_VARSAYILAN, PENCERE_TAVANI, base64Coz, pencereKomutu, pencereKes, senkParcalaraBol, parcaDurumlariKur, senkGovdesiTemizle,
+  DIKIS_KUYRUK_BAYT, DEVRALMA_DENEME_TAVANI, dikisDogrula,
 } from './senk-mantik.mjs'
 import { satirlariAyristir, gizliSuz, maliyetHesapla, VIBENTO_FIYAT } from './gunluk.mjs'
 import { HOOK_SURUM, pencereAdiAl } from './olay-mantik.mjs'
@@ -21,7 +22,7 @@ type Mesaj = Record<string, unknown> & { _ofset: number; sira: number; metin?: s
 type Parca = { bas: number; son: number; sira: number | null; suzulen: number; sonMu: boolean; mesajlar: Mesaj[]; durum?: Durum }
 type Pencere = { tampon: Uint8Array; bas: number; son: number }
 
-export type SenkOzeti = { mesaj: number; parca: number; ofset: number; hata: string | null; kod: number }
+export type SenkOzeti = { mesaj: number; parca: number; ofset: number; hata: string | null; kod: number; devralmaBekliyor?: boolean }
 
 // 0.1.26: günlük süzgeci + tur kimlikli kimlik kanıtı (`k2`). Kanıt araç girdisi olarak yerel dökümde kalabilir; bilgisayardan çıkmaz.
 const suzgec = kanitliSuzgec(gizliSuz as (metin: string) => { metin: string; sayi: number; turler: Record<string, number> })
@@ -48,6 +49,8 @@ export function senkKur(sunucu: string, kapi: KlasorKapisi = klasorKapisiYerel) 
 
 /** Klasör kapısı kapalıyken eşitlemenin özet hatası (Stop'ta alt ajan eşitlemesi de buna bakar). */
 export const KLASOR_KAPALI_HATASI = 'klasor bagli degil'
+export const BUTCE_DOLDU = 'butce doldu'
+export const ZATEN_SURUYOR = 'zaten suruyor'
 
 export type Istek = (io: Io, token: string, yol: string, yontem: string, govde: unknown, ms: number) =>
   Promise<{ ok: boolean; kod: number; govde: Record<string, unknown> | null }>
@@ -94,6 +97,20 @@ export async function dosyaOku(io: Io, dosya: string, bas: number, uzunluk: numb
 }
 
 const oku = dosyaOku
+
+// 0.1.36 (sözleşme ofset-kardes §3 K3): dikiş tuttuğu hâlde devralan isteğin üst üste düştüğü koşu sayısı, dosya başına (süreç içi).
+// `ozet.devralmaBekliyor`: dikiş tuttu ama devralan ilk parça henüz yazılamadı (hata, bütçe, yeni bayt yok); çağıran o turda alt ajan
+// eşitlemesini atlar (alt ajan satırları yeni köke kopyalanmadan o dosyalar baştan okunmasın). Tavan aşılınca öneri bırakılır.
+const devralmaDusen = new Map<string, number>()
+function devralmaTamam(dosya: unknown, ozet: SenkOzeti) {
+  ozet.devralmaBekliyor = false
+  if (typeof dosya === 'string') devralmaDusen.delete(dosya)
+}
+function devralmaDustuMu(dosya: unknown, ozet: SenkOzeti) {
+  // Bütçe dolması düşüş değildir (yavaş makinede üç tur bütçe dolunca öneri bırakılıp GB'larca dosya baştan okunmasın).
+  if (typeof dosya !== 'string' || ozet.devralmaBekliyor !== true || ozet.hata === null || ozet.hata === BUTCE_DOLDU) return
+  devralmaDusen.set(dosya, (devralmaDusen.get(dosya) ?? 0) + 1)
+}
 
 /**
  * Satır sınırında biten pencere; LF yoksa pencere büyür (tavana kadar). Tavanda da LF yoksa { uzun: satır sonu ofseti | null }.
@@ -143,19 +160,38 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
         return ozet
       }
       if (typeof dosya !== 'string' || dosya.length === 0) { ozet.hata = 'transkript yolu yok'; return ozet }
-      if (suren.has(dosya)) { ozet.hata = 'zaten suruyor'; return ozet }
+      if (suren.has(dosya)) { ozet.hata = ZATEN_SURUYOR; return ozet }
       suren.add(dosya)
       const baslangic = await io.simdi()
       const kalan = async () => butceMs - ((await io.simdi()) - baslangic)
       try {
         const boy = await io.dosyaBoyu(dosya)
         if (boy === null) { ozet.hata = 'transkript dosyasi bulunamadi'; return ozet }
-        const bas = await istek(io, token, `/api/senk?dosya=${encodeURIComponent(dosya)}`, 'GET', null, await kalan())
+        // `dikis=1` (0.1.36): bu eklenti dikişi doğrulayabilir; sunucu ancak o zaman başka yoldaki kardeş kaydın ofsetini önerir.
+        const bas = await istek(io, token, `/api/senk?dosya=${encodeURIComponent(dosya)}&dikis=1`, 'GET', null, await kalan())
         if (!bas.ok || !bas.govde) { ozet.hata = `ofset alinamadi (HTTP ${bas.kod})`; ozet.kod = bas.kod; return ozet }
         let ofset = Number(bas.govde.ofset)
         if (!Number.isFinite(ofset) || ofset < 0) ofset = 0
         let durum: Durum = bas.govde.ayristirici_durumu && typeof bas.govde.ayristirici_durumu === 'object'
           ? bas.govde.ayristirici_durumu as Durum : {}
+        // 0.1.36 (sözleşme ofset-kardes §3 K2): ofset bu dosyanın kendi kaydından değil, aynı konuşmanın ESKİ yoldaki kaydından önerildiyse
+        // (konuşma başka hesap klasörüne taşınmış) önce DİKİŞ doğrulanır. Tutmazsa öneri de ÖNERİLEN DURUM da atılır: dosya 0'dan, temiz
+        // durumla okunur (bugünkü davranış). Tutarsa bu koşunun istekleri `dikis: true` taşır; sunucu ancak o beyanla devralır.
+        let devralma = false
+        if (bas.govde.kardes === true) {
+          let tutuyor = false
+          // Devralan istek bu dosyada üst üste düştüyse (ör. alt ajan kopyası her seferinde hata veriyor) öneri bırakılır: 0'dan okunur.
+          if ((devralmaDusen.get(dosya) ?? 0) < DEVRALMA_DENEME_TAVANI && ofset > 0 && ofset <= boy && typeof bas.govde.dikis_uuid === 'string') {
+            const kuyrukBoyu = Math.min(ofset, DIKIS_KUYRUK_BAYT)
+            // Okunamayan ya da eksik gelen kuyruk "tutmuyor" demektir; okuma hatası eşitlemeyi kesmez.
+            const kuyruk = await oku(io, dosya, ofset - kuyrukBoyu, kuyrukBoyu).catch(() => null)
+            tutuyor = kuyruk !== null && kuyruk.length === kuyrukBoyu
+              && dikisDogrula(kuyruk, bas.govde.dikis_uuid, (metin: string) => ayristir(metin, 0, {}).mesajlar.length)
+          }
+          // Dikiş tuttu: devralan ilk parça yazılana kadar özet "bekliyor" der (çağıran o turda alt ajan eşitlemesini atlar; K3).
+          if (tutuyor) { devralma = true; ozet.devralmaBekliyor = true }
+          else { ofset = 0; durum = {} }
+        }
         if (ofset > boy) ofset = 0
         ozet.ofset = ofset
         const suzulenTurlerToplam: Record<string, number> = {}
@@ -163,7 +199,7 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
         let imlec = ofset
         let dur = false
         while (!dur && imlec < boy) {
-          if ((await kalan()) <= 500) { ozet.hata = 'butce doldu'; break }
+          if ((await kalan()) <= 500) { ozet.hata = BUTCE_DOLDU; break }
           const pnc = await pencereOku(io, dosya, imlec, boy)
           if (!pnc) break
           if ('uzun' in pnc) {
@@ -173,8 +209,10 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
               dosya, dis_seans_id: disSeansId, cwd, baslangic_ofset: imlec, bitis_ofset: pnc.uzun,
               ayristirici_durumu: { son_sira: durum.son_sira, son_mesaj_id: durum.son_mesaj_id, arac_adlari: durum.arac_adlari },
               suzulen: 0, hatali: 1, hook_surum: HOOK_SURUM, yerel_boyut: boy, mesajlar: [], klasor_karari: klasorKarari,
+              ...(devralma ? { dikis: true } : {}),
             }, await kalan())
             if (!y.ok) { ozet.kod = y.kod; ozet.hata = `uzun satir gecilemedi (HTTP ${y.kod})`; break }
+            if (devralma) devralmaTamam(dosya, ozet)
             imlec = pnc.uzun
             continue
           }
@@ -194,7 +232,7 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
           parcaDurumlariKur(parcalar, 0, pnc, pencereBasDurum, cozum.durum, ayristir)
           let i = 0
           while (i < parcalar.length) {
-            if ((await kalan()) <= 500) { ozet.hata = 'butce doldu'; dur = true; break }
+            if ((await kalan()) <= 500) { ozet.hata = BUTCE_DOLDU; dur = true; break }
             const parca = parcalar[i] as Parca
             const pd = parca.durum ?? durum
             const gonderilecek: Durum = { son_sira: parca.sira === null ? pd.son_sira : parca.sira, son_mesaj_id: pd.son_mesaj_id, arac_adlari: pd.arac_adlari }
@@ -205,6 +243,7 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
               suzulen: parca.suzulen, hatali: parca.sonMu ? cozum.hatali : 0, hook_surum: HOOK_SURUM, yerel_boyut: boy,
               mesajlar: parca.mesajlar.map(senkGovdesiTemizle), klasor_karari: klasorKarari,
             }
+            if (devralma) govde.dikis = true
             if (gidecekAd !== null) govde.pencere_adi = gidecekAd
             const y = await istek(io, token, '/api/senk', 'POST', govde, await kalan())
             if (!y.ok) {
@@ -225,14 +264,17 @@ async function senkYapIc(io: Io, istek: Istek, suren: Set<string>, token: string
               break
             }
             ozet.parca += 1
+            if (devralma) devralmaTamam(dosya, ozet)
             ozet.ofset = y.govde && typeof y.govde.ofset === 'number' ? y.govde.ofset : parca.son
             i += 1
           }
           imlec = pnc.son
         }
+        devralmaDustuMu(dosya, ozet)
         return ozet
       } catch {
         ozet.hata = 'beklenmeyen hata'
+        devralmaDustuMu(dosya, ozet)
         return ozet
       } finally {
         suren.delete(dosya)

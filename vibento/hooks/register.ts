@@ -31,7 +31,7 @@ import { adKaydiKur, adKaydiOku, adListesiAnahtari, adListesiIstenirMi, sozAlanl
 import { durumSatiri, vekaletBitisAl, vekaletParcasi } from './vekalet-mantik.mjs'
 import { eslemeKur, type Baglanti } from './esleme.ts'
 import { olayKur } from './olay.ts'
-import { senkKur, istekYap, KLASOR_KAPALI_HATASI, type Istek } from './senk.ts'
+import { senkKur, istekYap, KLASOR_KAPALI_HATASI, ZATEN_SURUYOR, type Istek } from './senk.ts'
 import { altAjanEsitle } from './altajan.ts'
 import { uyandirmaKur } from './uyandirma.ts'
 import { arkaPlanKur } from './arka-plan.ts'
@@ -564,7 +564,8 @@ export const register: Register = (on, options) => {
       // Alt ajan eşitlemesi de kapıya bağlı (eskiden eşitlemenin sonucuna bakmadan koşuyordu): eşitleme klasörü kapalı bulduysa koşmaz,
       // koşarsa ofset sorgusundan önce kapıyı yeniden sorar (bu arada karar kaldırılmış olabilir).
       void senk.senkYap(io, k.token, e.transcript_path, e.session_id, e.cwd, 20_000)
-        .then((ozet) => (ozet.hata === KLASOR_KAPALI_HATASI ? undefined : altAjanEsitle(io, istek, k.token, e.transcript_path, e.session_id, 15_000,
+        // 0.1.36 (ofset-kardes §3 K3): taşınan konuşmanın devralması bu turda tamamlanmadıysa alt ajan eşitlemesi de atlanır.
+        .then((ozet) => (ozet.hata === KLASOR_KAPALI_HATASI || ozet.hata === ZATEN_SURUYOR || ozet.devralmaBekliyor === true ? undefined : altAjanEsitle(io, istek, k.token, e.transcript_path, e.session_id, 15_000,
           async () => (await klasorKapisiYerel(io, e.cwd, e.session_id)).durum === 'acik')))
       // Düğme yalnız son yanıtın sorusunda (kart-mantik dugmeIzni).
       try {

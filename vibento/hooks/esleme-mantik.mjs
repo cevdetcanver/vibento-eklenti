@@ -9,7 +9,7 @@
 
 export const ISTEMCI = 'claude-code';
 // `.claude-plugin/plugin.json` sürümüyle aynı (test denetler); sunucuya `istemci_surum` olarak gider.
-export const SURUM = '0.1.35';
+export const SURUM = '0.1.36';
 export const BAGLANTI_ANAHTARI = 'vibento.baglanti';
 export const ESLEME_ANAHTARI = 'vibento.esleme';
 // Ortak başlık dosyasındaki anahtarın hangi bağlantıya ait olduğu: yalnız aynı bağlantının anahtarı benimsenir (tarama Ek 9 Y1). Sunucuya zararsız ek başlık.
